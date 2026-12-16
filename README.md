@@ -1,3 +1,9 @@
+# Cobalt Voice fork
+
+[Build and release setup](voice/README.md) for the experimental Yandex voice-over fork. Device verification is still pending.
+
+---
+
 # 💠 TizenTube Cobalt
 
 <p align="center">

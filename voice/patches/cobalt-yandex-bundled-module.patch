@@ -1,0 +1,87 @@
+diff --git a/third_party/blink/renderer/core/dom/document.cc b/third_party/blink/renderer/core/dom/document.cc
+index 285aba907e..b4f9afd872 100644
+--- a/third_party/blink/renderer/core/dom/document.cc
++++ b/third_party/blink/renderer/core/dom/document.cc
+@@ -28,6 +28,9 @@
+  */
+ 
+ #include "third_party/blink/renderer/core/dom/document.h"
++#include "base/base64.h"
++#include "third_party/blink/renderer/core/dom/cobalt_bundled_tizentube.h"
++#include "third_party/blink/renderer/core/script/classic_script.h"
+ 
+ #include <algorithm>
+ #include <memory>
+@@ -4010,44 +4013,15 @@ void Document::ImplicitClose() {
+ 
+   load_event_progress_ = kLoadEventInProgress;
+ 
+-  // TizenTube userscript injection.
+-  if (IsA<HTMLDocument>(this)) {
+-    Element* script_container = head();
+-
+-    if (!script_container) {
+-      script_container = documentElement();
+-    }
+-
+-    if (script_container) {
+-      auto* script = CreateRawElement(html_names::kScriptTag);
+-
+-      double epoch_time = base::Time::Now().InMillisecondsFSinceUnixEpochIgnoringNull();
+-      std::string url =
+-        std::string("https://cdn.jsdelivr.net/npm/@foxreis/tizentube/dist/userScript.js?v=")
+-        + std::to_string(epoch_time);
+-
+-      script->setAttribute(html_names::kSrcAttr, AtomicString(url.c_str()));
+-
+-      script_container->appendChild(script);
+-
+-      // Request to cdn.jsdelivr.net with HEAD method to see if JSDelivr is reachable.
+-      auto* request_script = CreateRawElement(html_names::kScriptTag);
+-      // Use a small script to check if the JSDelivr is reachable.
+-      std::string check_script = R"(
+-      const errMsg = 'JSDelivr is not reachable, TizenTube userscript will not be loaded. This can happen due to network issues (such as your DNS server not resolving cdn.jsdelivr.net) or if your ISP is blocking access to JSDelivr.';
+-        fetch('https://cdn.jsdelivr.net/npm/@foxreis/tizentube/dist/userScript.js', { method: 'HEAD' })
+-          .then(response => {
+-            if (!response.ok) {
+-              console.error('JSDelivr is not reachable. Status:', response.status);
+-              h5vcc.tizentube.ShowAlertDialog('Error', errMsg);
+-            }
+-          })
+-          .catch(error => {
+-            h5vcc.tizentube.ShowAlertDialog('Error', errMsg);
+-          });
+-      )";
+-      request_script->setTextContent(AtomicString(check_script.c_str()));
+-      script_container->appendChild(request_script);
++  // Run the fixed application bundle, never page-supplied script text.
++  if (IsA<HTMLDocument>(this) && domWindow() && IsInMainFrame() &&
++      Url().ProtocolIs("https") && Url().Host() == "www.youtube.com" &&
++      (!Url().HasPort() || Url().Port() == 443) &&
++      (Url().GetPath() == "/tv" || Url().GetPath() == "/tv/")) {
++    std::string bundled_script;
++    if (base::Base64Decode(kCobaltBundledTizenTube, &bundled_script)) {
++      ClassicScript::CreateUnspecifiedScript(String::FromUTF8(bundled_script))
++          ->RunScript(domWindow());
+     }
+   }
+ 
+diff --git a/third_party/blink/renderer/core/frame/csp/content_security_policy.cc b/third_party/blink/renderer/core/frame/csp/content_security_policy.cc
+index 986979b306..ad36817602 100644
+--- a/third_party/blink/renderer/core/frame/csp/content_security_policy.cc
++++ b/third_party/blink/renderer/core/frame/csp/content_security_policy.cc
+@@ -903,6 +903,14 @@ bool ContentSecurityPolicy::AllowFromSource(
+ 
+   CSPCheckResult result = CSPCheckResult::Allowed();
+ 
++  // Only media on the trusted YouTube TV origin can load the Yandex audio.
++  // Never allow Yandex as a script, frame or general fetch destination.
++  if (type == CSPDirectiveName::MediaSrc && url.ProtocolIs("https") &&
++      url.Host() == "vtrans.s3-private.mds.yandex.net" &&
++      delegate_ && delegate_->GetSecurityOrigin()->Protocol() == "https" &&
++      delegate_->GetSecurityOrigin()->Host() == "www.youtube.com") {
++    return true;
++  }
+   // Add an allow list array
+   const Vector<std::string> kAllowList = {
+       "cdn.jsdelivr.net",

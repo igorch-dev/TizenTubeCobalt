@@ -1,0 +1,239 @@
+diff --git a/cobalt/browser/h5vcc_tizentube/h5vcc_tizentube_impl.cc b/cobalt/browser/h5vcc_tizentube/h5vcc_tizentube_impl.cc
+--- a/cobalt/browser/h5vcc_tizentube/h5vcc_tizentube_impl.cc
++++ b/cobalt/browser/h5vcc_tizentube/h5vcc_tizentube_impl.cc
+@@ -21,7 +21,23 @@
+ #include "starboard/android/shared/starboard_bridge.h"
+ #endif  // BUILDFLAG(IS_ANDROID)
+ 
++#include <memory>
++#include <optional>
+ #include <string>
++
++#include "base/base64.h"
++#include "base/functional/bind.h"
++#include "base/json/json_reader.h"
++#include "base/json/json_writer.h"
++#include "content/public/browser/storage_partition.h"
++#include "net/base/load_flags.h"
++#include "net/http/http_response_headers.h"
++#include "net/http/http_util.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/shared_url_loader_factory.h"
++#include "services/network/public/cpp/simple_url_loader.h"
++#include "services/network/public/mojom/url_response_head.mojom.h"
+ #include <variant>
+ 
+ #include "cobalt/browser/global_features.h"
+@@ -93,6 +109,105 @@
+   // Implementation for setting frame rate
+ }
+ 
++H5vccTizentubeImpl::~H5vccTizentubeImpl() = default;
++
++void H5vccTizentubeImpl::RequestYandexVoice(
++    const std::string& payload,
++    RequestYandexVoiceCallback callback) {
++  constexpr char kRejected[] = R"({"status":0,"body":""})";
++  const GURL& page = render_frame_host().GetLastCommittedURL();
++  const bool tv_page = page.SchemeIs("https") &&
++      page.host_piece() == "www.youtube.com" && page.EffectiveIntPort() == 443 &&
++      (page.path_piece() == "/tv" || page.path_piece() == "/tv/") &&
++      !render_frame_host().GetParentOrOuterDocument();
++  if (!tv_page || loader_ || payload.size() > 32768) {
++    std::move(callback).Run(kRejected);
++    return;
++  }
++  auto input = base::JSONReader::ReadDict(payload);
++  const std::string* path = input ? input->FindString("path") : nullptr;
++  const std::string* envelope = input ? input->FindString("body") : nullptr;
++  const base::Value::Dict* headers = input ? input->FindDict("headers") : nullptr;
++  std::string body;
++  if (!path || (*path != "/session/create" &&
++                *path != "/video-translation/translate") ||
++      !headers || headers->size() > 6 || !envelope ||
++      !base::Base64Decode(*envelope, &body) || body.empty() || body.size() > 16384) {
++    std::move(callback).Run(kRejected);
++    return;
++  }
++
++  auto request = std::make_unique<network::ResourceRequest>();
++  request->url = GURL("https://api.browser.yandex.ru" + *path);
++  request->method = "POST";
++  request->credentials_mode = network::mojom::CredentialsMode::kOmit;
++  request->redirect_mode = network::mojom::RedirectMode::kError;
++  request->load_flags = net::LOAD_DO_NOT_SAVE_COOKIES;
++  // CredentialsMode::kOmit handles cookies and network credentials.
++  // Never reuse an account context for the voice request.
++  for (const auto [name, value] : *headers) {
++    // No Cookie, Authorization, Origin, Referrer, arbitrary URL or upload path.
++    if (name != "cache-control" && name != "content-type" && name != "pragma" &&
++        name != "vtrans-signature" && name != "sec-vtrans-sk" &&
++        name != "sec-vtrans-token") {
++      std::move(callback).Run(kRejected);
++      return;
++    }
++    const auto* str = value.GetIfString();
++    if (!str || str->size() > 2048 || !net::HttpUtil::IsValidHeaderValue(*str)) {
++      std::move(callback).Run(kRejected);
++      return;
++    }
++    if (name != "content-type") request->headers.SetHeader(name, *str);
++  }
++  const auto now = base::TimeTicks::Now();
++  if (voice_window_.is_null() || now - voice_window_ >= base::Seconds(10)) {
++    voice_window_ = now;
++    voice_requests_ = 0;
++  }
++  if (++voice_requests_ > 6) {
++    std::move(callback).Run(kRejected);
++    return;
++  }
++  static constexpr net::NetworkTrafficAnnotationTag kTraffic =
++      net::DefineNetworkTrafficAnnotation("cobalt_yandex_voice", R"(
++        semantics {
++          sender: "Cobalt voice-over"
++          description: "Requests Russian voice-over of a public video by user action."
++          trigger: "User selects Yandex voice-over in the TV player."
++          data: "Public video identifier, language, and anonymous protocol session."
++          destination: OTHER
++        }
++        policy {
++          cookies_allowed: NO
++          setting: "Only runs when the user explicitly selects voice-over."
++          policy_exception_justification: "Not available without explicit playback action."
++        })");
++  loader_ = network::SimpleURLLoader::Create(std::move(request), kTraffic);
++  loader_->SetTimeoutDuration(base::Seconds(18));
++  loader_->SetAllowHttpErrorResults(true);
++  loader_->AttachStringForUpload(body, "application/x-protobuf");
++  auto factory = render_frame_host().GetStoragePartition()
++                     ->GetURLLoaderFactoryForBrowserProcess();
++  loader_->DownloadToString(
++      factory.get(),
++      base::BindOnce(&H5vccTizentubeImpl::OnYandexVoiceResponse,
++                     weak_factory_.GetWeakPtr(), std::move(callback)),
++      128 * 1024);
++}
++
++void H5vccTizentubeImpl::OnYandexVoiceResponse(
++    RequestYandexVoiceCallback callback, std::optional<std::string> bytes) {
++  int status = 0;
++  if (loader_->ResponseInfo() && loader_->ResponseInfo()->headers)
++    status = loader_->ResponseInfo()->headers->response_code();
++  loader_.reset();
++  base::Value::Dict response;
++  response.Set("status", status);
++  response.Set("body", bytes ? base::Base64Encode(*bytes) : std::string());
++  std::move(callback).Run(base::WriteJson(response).value_or("{}"));
++}
++
+ void H5vccTizentubeImpl::SetUserAgent(const std::string& user_agent) {
+   cobalt::GlobalFeatures::GetInstance()->SetSettings(
+       "user_agent_override", user_agent);
+diff --git a/cobalt/browser/h5vcc_tizentube/h5vcc_tizentube_impl.h b/cobalt/browser/h5vcc_tizentube/h5vcc_tizentube_impl.h
+--- a/cobalt/browser/h5vcc_tizentube/h5vcc_tizentube_impl.h
++++ b/cobalt/browser/h5vcc_tizentube/h5vcc_tizentube_impl.h
+@@ -15,7 +15,13 @@
+ #ifndef COBALT_BROWSER_H5VCC_TIZENTUBE_H5VCC_TIZENTUBE_IMPL_H_
+ #define COBALT_BROWSER_H5VCC_TIZENTUBE_H5VCC_TIZENTUBE_IMPL_H_
+ 
++#include <memory>
++#include <optional>
+ #include <string>
++
++#include "base/memory/weak_ptr.h"
++#include "base/time/time.h"
++#include "services/network/public/cpp/simple_url_loader.h"
+ 
+ #include "cobalt/browser/h5vcc_tizentube/public/mojom/h5vcc_tizentube.mojom.h"
+ #include "content/public/browser/document_service.h"
+@@ -46,11 +52,19 @@
+   void GetArchitecture(GetArchitectureCallback callback) override;
+   void GetBrandAndModel(GetBrandAndModelCallback callback) override;
+   void SetFrameRate(float frame_rate) override;
++  ~H5vccTizentubeImpl() override;
++  void RequestYandexVoice(const std::string& payload, RequestYandexVoiceCallback callback) override;
+   void SetUserAgent(const std::string& user_agent) override;
+ 
+  private:
+   H5vccTizentubeImpl(content::RenderFrameHost& render_frame_host,
+                      mojo::PendingReceiver<mojom::H5vccTizentube> receiver);
++  void OnYandexVoiceResponse(RequestYandexVoiceCallback callback,
++                             std::optional<std::string> bytes);
++  std::unique_ptr<network::SimpleURLLoader> loader_;
++  base::TimeTicks voice_window_;
++  unsigned voice_requests_ = 0;
++  base::WeakPtrFactory<H5vccTizentubeImpl> weak_factory_{this};
+ };
+ 
+ }  // namespace h5vcc_tizentube
+diff --git a/cobalt/browser/h5vcc_tizentube/BUILD.gn b/cobalt/browser/h5vcc_tizentube/BUILD.gn
+--- a/cobalt/browser/h5vcc_tizentube/BUILD.gn
++++ b/cobalt/browser/h5vcc_tizentube/BUILD.gn
+@@ -25,5 +25,8 @@
+     "//cobalt/shell:cobalt_shell_lib",
+     "//content/public/browser",
+     "//mojo/public/cpp/bindings",
++    "//net",
++    "//services/network/public/cpp",
++    "//services/network/public/mojom",
+   ]
+ }
+diff --git a/cobalt/browser/h5vcc_tizentube/public/mojom/h5vcc_tizentube.mojom b/cobalt/browser/h5vcc_tizentube/public/mojom/h5vcc_tizentube.mojom
+--- a/cobalt/browser/h5vcc_tizentube/public/mojom/h5vcc_tizentube.mojom
++++ b/cobalt/browser/h5vcc_tizentube/public/mojom/h5vcc_tizentube.mojom
+@@ -21,4 +21,5 @@
+   GetBrandAndModel() => (string brand_and_model);
+   SetFrameRate(float frame_rate);
+   SetUserAgent(string user_agent);
++  RequestYandexVoice(string payload) => (string response);
+ };
+diff --git a/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.idl b/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.idl
+--- a/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.idl
++++ b/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.idl
+@@ -25,6 +25,7 @@
+   DOMString GetArchitecture();
+   void SetFrameRate(float frame_rate);
+   void EnterPIP();
++  [CallWith=ScriptState] Promise<DOMString> RequestYandexVoice(DOMString payload);
+   [CallWith=ScriptState, RaisesException]
+   boolean SetUserAgent(DOMString user_agent);
+   [CallWith=ScriptState, RaisesException]
+diff --git a/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.h b/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.h
+--- a/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.h
++++ b/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.h
+@@ -58,6 +58,7 @@
+ 
+   void SetFrameRate(float frame_rate);
+   void EnterPIP();
++  ScriptPromise<IDLString> RequestYandexVoice(ScriptState*, const WTF::String& payload);
+   bool SetUserAgent(ScriptState* script_state,
+                     const WTF::String& user_agent,
+                     ExceptionState& exception_state);
+diff --git a/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.cc b/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.cc
+--- a/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.cc
++++ b/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.cc
+@@ -104,6 +104,22 @@
+   #endif // BUILDFLAG(IS_ANDROID)
+ }
+ 
++ScriptPromise<IDLString> H5vccTizenTube::RequestYandexVoice(
++    ScriptState* script_state, const WTF::String& payload) {
++  auto* resolver = MakeGarbageCollected<ScriptPromiseResolver<IDLString>>(script_state);
++  auto promise = resolver->Promise();
++  if (!EnsureReceiverIsBound()) {
++    resolver->Resolve(String("{}"));
++    return promise;
++  }
++  service_->RequestYandexVoice(
++      payload, WTF::BindOnce(
++          [](ScriptPromiseResolver<IDLString>* completion, const String& response) {
++            completion->Resolve(response);
++          }, WrapPersistent(resolver)));
++  return promise;
++}
++
+ bool H5vccTizenTube::EnsureReceiverIsBound() {
+   if (service_.is_bound()) {
+     return true;

@@ -1,0 +1,22 @@
+name: Voice module checks
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ['voice/**', '.github/workflows/voice-checks.yml']
+  push:
+    branches: [main]
+    paths: ['voice/**', '.github/workflows/voice-checks.yml']
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: voice
+      - run: bash -n voice/build-module.sh voice/build-native.sh
+      - run: python3 -m py_compile voice/prepare-ci.py voice/repair-android-resources.py
+      - run: bash voice/build-module.sh "$RUNNER_TEMP/tizentube-module"

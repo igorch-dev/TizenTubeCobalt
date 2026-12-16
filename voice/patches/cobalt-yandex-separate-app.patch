@@ -1,0 +1,24 @@
+diff --git a/cobalt/android/BUILD.gn b/cobalt/android/BUILD.gn
+--- a/cobalt/android/BUILD.gn
++++ b/cobalt/android/BUILD.gn
+@@ -20,7 +20,7 @@
+   input = "//cobalt/shell/android/shell_apk/AndroidManifest.xml.jinja2"
+   output = cobalt_manifest
+   variables = [
+-    "manifest_package=io.gh.reisxd.tizentube.cobalt",
++    "manifest_package=io.igorch.cobalt.voicepreview",
+     "build_type=$build_type",
+   ]
+ }
+diff --git a/cobalt/shell/android/shell_apk/AndroidManifest.xml.jinja2 b/cobalt/shell/android/shell_apk/AndroidManifest.xml.jinja2
+--- a/cobalt/shell/android/shell_apk/AndroidManifest.xml.jinja2
++++ b/cobalt/shell/android/shell_apk/AndroidManifest.xml.jinja2
+@@ -60,7 +60,7 @@
+             android:zygotePreloadName="org.chromium.content_public.app.ZygotePreload"
+             {# Always enable debuggable=true for development. This manifest is only used for the development shell (CoAT) and does not affect the production Kimono app. #}
+             android:debuggable="true"
+-            android:label="{% block application_label %}TizenTube{% endblock %}">
++            android:label="{% block application_label %}Cobalt Voice Preview{% endblock %}">
+         {# Always enable profileable for development. This manifest is only used for the development shell (CoAT) and does not affect the production Kimono app. #}
+         <profileable android:shell="true" android:enabled="true" />
+         {% block main_activity %}
