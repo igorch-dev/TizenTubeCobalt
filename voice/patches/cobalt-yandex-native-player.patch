@@ -1,0 +1,477 @@
+diff --git a/cobalt/android/BUILD.gn b/cobalt/android/BUILD.gn
+index bef54491df..6b82f44502 100644
+--- a/cobalt/android/BUILD.gn
++++ b/cobalt/android/BUILD.gn
+@@ -90,6 +90,7 @@ generate_jni("jni_headers") {
+ generate_jni("browser_jni_headers") {
+   sources = [
+     "apk/app/src/main/java/dev/cobalt/browser/CobaltContentBrowserClient.java",
++    "apk/app/src/main/java/dev/cobalt/browser/YandexVoicePlayer.java",
+   ]
+ }
+ 
+@@ -106,9 +107,16 @@ source_set("app_event_bridge") {
+ android_library("cobalt_browser_java") {
+   sources = [
+     "apk/app/src/main/java/dev/cobalt/browser/CobaltContentBrowserClient.java",
++    "apk/app/src/main/java/dev/cobalt/browser/YandexVoicePlayer.java",
+   ]
+   srcjar_deps = [ ":browser_jni_headers" ]
+-  deps = [ "//third_party/jni_zero:jni_zero_java" ]
++  deps = [
++    "//base:base_java",
++    "//third_party/androidx:androidx_media3_media3_common_java",
++    "//third_party/androidx:androidx_media3_media3_datasource_java",
++    "//third_party/androidx:androidx_media3_media3_exoplayer_java",
++    "//third_party/jni_zero:jni_zero_java",
++  ]
+ }
+ 
+ android_library("cobalt_main_java") {
+@@ -370,7 +378,7 @@ android_apk("cobalt_apk") {
+   include_size_info = is_official_build
+   version_code = "202"
+   version_name = "2.0.2"
+-  keystore_path = "../../../../.android/debug.keystore"
++  keystore_path = "//out/voice-preview-signing/debug.keystore"
+   keystore_name = "androiddebugkey"
+   keystore_password = "android"
+ }
+diff --git a/cobalt/android/apk/app/src/main/java/dev/cobalt/browser/YandexVoicePlayer.java b/cobalt/android/apk/app/src/main/java/dev/cobalt/browser/YandexVoicePlayer.java
+new file mode 100644
+index 0000000000..5f77de6530
+--- /dev/null
++++ b/cobalt/android/apk/app/src/main/java/dev/cobalt/browser/YandexVoicePlayer.java
+@@ -0,0 +1,210 @@
++package dev.cobalt.browser;
++
++import android.content.Context;
++import android.net.Uri;
++import android.os.Handler;
++import android.os.Looper;
++import androidx.media3.common.AudioAttributes;
++import androidx.media3.common.C;
++import androidx.media3.common.MediaItem;
++import androidx.media3.common.PlaybackException;
++import androidx.media3.common.PlaybackParameters;
++import androidx.media3.common.Player;
++import androidx.media3.common.audio.AudioProcessor;
++import androidx.media3.common.audio.SonicAudioProcessor;
++import androidx.media3.datasource.BaseDataSource;
++import androidx.media3.datasource.DataSpec;
++import androidx.media3.exoplayer.DefaultRenderersFactory;
++import androidx.media3.exoplayer.ExoPlayer;
++import androidx.media3.exoplayer.SeekParameters;
++import androidx.media3.exoplayer.audio.AudioSink;
++import androidx.media3.exoplayer.audio.DefaultAudioSink;
++import androidx.media3.exoplayer.source.ProgressiveMediaSource;
++import java.io.EOFException;
++import java.io.IOException;
++import java.io.InputStream;
++import java.net.URI;
++import javax.net.ssl.HttpsURLConnection;
++import java.net.URL;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++import org.chromium.base.ContextUtils;
++import org.jni_zero.CalledByNative;
++
++/** An isolated, PCM-only Media3 path for the approved voice-over audio. */
++public final class YandexVoicePlayer {
++    private static final int EMPTY=0, PREPARING=1, READY=2, PLAYING=3, ENDED=4, FAILED=5;
++    private static final int OUTPUT_HZ=48000;
++    private static final String CDN="vtrans.s3-private.mds.yandex.net";
++    private static final long MAX_BYTES=256L*1024*1024;
++    private static final long MAX_POSITION_MS=86400000L;
++    private static final Pattern RANGE=Pattern.compile("bytes (\\d+)-(\\d+)/(\\d+)");
++    private static YandexVoicePlayer instance;
++    private final Handler handler=new Handler(Looper.getMainLooper());
++    private final Runnable expire=this::closeCurrent;
++    private ExoPlayer player;
++    private long owner;
++    private int terminal;
++    private float appliedSpeed=1f, appliedVolume=0f;
++    private boolean wantedPlaying;
++
++    public static boolean approvedUrl(String value) {
++        if(value==null||value.length()>4096)return false;
++        try {
++            URI u=URI.create(value);
++            return "https".equals(u.getScheme())&&CDN.equals(u.getHost())&&
++                    u.getPort()==-1&&u.getRawUserInfo()==null&&u.getRawFragment()==null&&
++                    u.getRawPath()!=null&&!u.getRawPath().isEmpty()&&!u.getRawPath().equals("/");
++        } catch(IllegalArgumentException e){return false;}
++    }
++    @CalledByNative
++    private static long command(long token,int op,String url,boolean play,int seekMs,float speed,float level) {
++        if(Looper.getMainLooper()!=Looper.myLooper())return pack(FAILED,-1);
++        if(instance==null)instance=new YandexVoicePlayer();
++        YandexVoicePlayer p=instance;
++        if(op==0)p.open(token,url);
++        else if(op==1)p.sync(token,play,seekMs,speed,level);
++        else if(op==2)p.close(token);
++        else if(op!=3)return pack(FAILED,-1);
++        if(p.owner!=token)return pack(EMPTY,-1);
++        if(p.player!=null){
++            p.handler.removeCallbacks(p.expire);
++            p.handler.postDelayed(p.expire,8000);
++        }
++        try {
++            int state=p.state();
++            long time=p.player!=null&&state!=PREPARING?p.player.getCurrentPosition():-1;
++            return pack(state,(int)Math.min(time,MAX_POSITION_MS));
++        } catch(RuntimeException e){p.fail(token);return pack(FAILED,-1);}
++    }
++    private static long pack(int state,int position){return ((long)state<<32)|(position&0xffffffffL);}
++    private int state(){
++        if(player==null)return terminal;
++        if(player.getPlaybackState()==Player.STATE_ENDED)return ENDED;
++        if(player.isPlaying())return PLAYING;
++        return player.getPlaybackState()==Player.STATE_READY?READY:PREPARING;
++    }
++    private void open(long token,String url) {
++        if(token<=0||!approvedUrl(url))return;
++        closeCurrent();
++        owner=token;
++        try {
++            Context c=ContextUtils.getApplicationContext();
++            DefaultRenderersFactory renderers=new DefaultRenderersFactory(c) {
++                @Override protected AudioSink buildAudioSink(Context context,boolean useFloat,boolean trackParams) {
++                    SonicAudioProcessor resampler=new SonicAudioProcessor();
++                    resampler.setOutputSampleRateHz(OUTPUT_HZ);
++                    return new DefaultAudioSink.Builder().setEnableFloatOutput(false)
++                            .setEnableAudioTrackPlaybackParams(false)
++                            .setAudioProcessors(new AudioProcessor[]{resampler}).build();
++                }
++            };
++            ExoPlayer made=new ExoPlayer.Builder(c,renderers).build();
++            player=made;
++            made.addListener(new Player.Listener(){
++                @Override public void onPlayerError(PlaybackException error){
++                    if(player==made&&owner==token)fail(token);
++                }
++            });
++            made.setAudioAttributes(new AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
++                    .setContentType(C.AUDIO_CONTENT_TYPE_SPEECH).build(),false);
++            made.setSeekParameters(SeekParameters.EXACT);
++            made.setVolume(0f);
++            made.setMediaSource(new ProgressiveMediaSource.Factory(VoiceSource::new)
++                    .createMediaSource(MediaItem.fromUri(url)));
++            made.prepare();
++        } catch(RuntimeException e){fail(token);}
++    }
++    private void sync(long token,boolean play,long seek,float rate,float level) {
++        if(token!=owner||player==null||seek< -1||seek>MAX_POSITION_MS||
++                !Float.isFinite(rate)||rate<.25f||rate>2f||
++                !Float.isFinite(level)||level<0f||level>1f)return;
++        try {
++            if(appliedVolume!=level){player.setVolume(level);appliedVolume=level;}
++            if(appliedSpeed!=rate){
++                player.setPlaybackParameters(new PlaybackParameters(rate,1f));
++                appliedSpeed=rate;
++            }
++            if(seek>=0)player.seekTo(seek);
++            if(wantedPlaying!=play){player.setPlayWhenReady(play);wantedPlaying=play;}
++        } catch(RuntimeException e){fail(token);}
++    }
++    private void fail(long token){closeCurrent();owner=token;terminal=FAILED;}
++    private void close(long token){if(token==owner)closeCurrent();}
++    private void closeCurrent(){
++        handler.removeCallbacks(expire);
++        ExoPlayer stale=player;
++        player=null;owner=0;terminal=EMPTY;wantedPlaying=false;appliedSpeed=1f;appliedVolume=0f;
++        if(stale!=null)stale.release();
++    }
++
++    /** Makes only bounded HTTPS byte-range reads; redirects and cookies are not inputs. */
++    private static final class VoiceSource extends BaseDataSource {
++        private HttpsURLConnection http;
++        private InputStream in;
++        private Uri uri;
++        private long remaining;
++        private boolean started;
++        VoiceSource(){super(true);}
++        @Override public long open(DataSpec spec)throws IOException {
++            String address=spec.uri.toString();
++            if(!approvedUrl(address)||spec.httpMethod!=DataSpec.HTTP_METHOD_GET||
++               spec.position<0||spec.position>=MAX_BYTES||spec.length==0||
++               (spec.length!=C.LENGTH_UNSET&&(spec.length<0||spec.length>MAX_BYTES-spec.position)))
++                throw new IOException("Invalid voice read");
++            transferInitializing(spec);
++            try {
++                http=(HttpsURLConnection)new URL(address).openConnection();
++                http.setInstanceFollowRedirects(false);
++                http.setConnectTimeout(6000);http.setReadTimeout(6000);
++                http.setUseCaches(false);
++                http.setRequestProperty("Accept-Encoding","identity");
++                if(spec.position>0||spec.length!=C.LENGTH_UNSET){
++                    String end=spec.length==C.LENGTH_UNSET?"":Long.toString(spec.position+spec.length-1);
++                    http.setRequestProperty("Range","bytes="+spec.position+"-"+end);
++                }
++                int status=http.getResponseCode();
++                if(status!=206&&(status!=200||spec.position!=0))throw new IOException("Unsupported voice response");
++                String type=http.getContentType();
++                if(type==null||!type.split(";",2)[0].trim().equalsIgnoreCase("audio/mpeg"))
++                    throw new IOException("Invalid voice format");
++                String encoding=http.getContentEncoding();
++                if(encoding!=null&&!encoding.equalsIgnoreCase("identity"))throw new IOException("Unsupported encoding");
++                long length=http.getContentLengthLong();
++                if(status==206){
++                    String header=http.getHeaderField("Content-Range");
++                    Matcher r=RANGE.matcher(header==null?"":header);
++                    if(!r.matches())throw new IOException("Invalid voice byte range");
++                    long start=Long.parseLong(r.group(1)),end=Long.parseLong(r.group(2)),total=Long.parseLong(r.group(3));
++                    if(start!=spec.position||end<start||end>=total||total>MAX_BYTES||
++                       (spec.length!=C.LENGTH_UNSET&&end-start+1>spec.length))throw new IOException("Voice range out of bounds");
++                    if(length!=-1&&length!=end-start+1)throw new IOException("Invalid voice response length");
++                    length=end-start+1;
++                }
++                if(length<=0||length>MAX_BYTES-spec.position)throw new IOException("Voice response size rejected");
++                remaining=spec.length==C.LENGTH_UNSET?length:Math.min(length,spec.length);
++                in=http.getInputStream();uri=spec.uri;started=true;transferStarted(spec);
++                return remaining;
++            } catch(IllegalArgumentException|IOException e){
++                try{close();}catch(IOException ignored){}
++                throw new IOException("Voice source rejected");
++            }
++        }
++        @Override public int read(byte[] b,int offset,int len)throws IOException{
++            if(len==0)return 0;
++            if(remaining==0)return C.RESULT_END_OF_INPUT;
++            int n=in.read(b,offset,(int)Math.min(remaining,len));
++            if(n<0)throw new EOFException("Incomplete voice stream");
++            remaining-=n;bytesTransferred(n);return n;
++        }
++        @Override public Uri getUri(){return uri;}
++        @Override public void close()throws IOException {
++            try{if(in!=null)in.close();}
++            finally{
++                in=null;uri=null;remaining=0;
++                if(http!=null){http.disconnect();http=null;}
++                if(started){started=false;transferEnded();}
++            }
++        }
++    }
++}
+\ No newline at end of file
+diff --git a/cobalt/browser/h5vcc_tizentube/BUILD.gn b/cobalt/browser/h5vcc_tizentube/BUILD.gn
+index 8b75ad9985..c3bb27160e 100644
+--- a/cobalt/browser/h5vcc_tizentube/BUILD.gn
++++ b/cobalt/browser/h5vcc_tizentube/BUILD.gn
+@@ -29,4 +29,7 @@ source_set("h5vcc_tizentube") {
+     "//services/network/public/cpp",
+     "//services/network/public/mojom",
+   ]
++  if (is_android) {
++    deps += [ "//cobalt/android:browser_jni_headers" ]
++  }
+ }
+diff --git a/cobalt/browser/h5vcc_tizentube/h5vcc_tizentube_impl.cc b/cobalt/browser/h5vcc_tizentube/h5vcc_tizentube_impl.cc
+index 9451d57a39..acbb9709d5 100644
+--- a/cobalt/browser/h5vcc_tizentube/h5vcc_tizentube_impl.cc
++++ b/cobalt/browser/h5vcc_tizentube/h5vcc_tizentube_impl.cc
+@@ -21,6 +21,8 @@
+ #include "starboard/android/shared/starboard_bridge.h"
+ #endif  // BUILDFLAG(IS_ANDROID)
+ 
++#include <atomic>
++#include <cmath>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -30,6 +32,7 @@
+ #include "base/json/json_reader.h"
+ #include "base/json/json_writer.h"
+ #include "content/public/browser/storage_partition.h"
++#include "content/public/browser/web_contents.h"
+ #include "net/base/load_flags.h"
+ #include "net/http/http_response_headers.h"
+ #include "net/http/http_util.h"
+@@ -41,6 +44,9 @@
+ #include <variant>
+ 
+ #include "cobalt/browser/global_features.h"
++#if BUILDFLAG(IS_ANDROID)
++#include "cobalt/android/browser_jni_headers/YandexVoicePlayer_jni.h"
++#endif
+ 
+ namespace h5vcc_tizentube {
+ #if BUILDFLAG(IS_ANDROID)
+@@ -109,7 +115,79 @@ void H5vccTizentubeImpl::SetFrameRate(float frame_rate) {
+   // Implementation for setting frame rate
+ }
+ 
+-H5vccTizentubeImpl::~H5vccTizentubeImpl() = default;
++H5vccTizentubeImpl::~H5vccTizentubeImpl() {
++#if BUILDFLAG(IS_ANDROID)
++  if (playback_owner_ != 0) {
++    auto* env = AttachCurrentThread();
++    Java_YandexVoicePlayer_command(
++        env, playback_owner_, 2, base::android::ConvertUTF8ToJavaString(env, ""),
++        false, -1, 1.0f, 0.0f);
++  }
++#endif
++}
++
++void H5vccTizentubeImpl::ControlYandexVoice(
++    int32_t operation, const std::string& url, bool play, int32_t seek_ms,
++    float rate, float level, ControlYandexVoiceCallback callback) {
++  constexpr char kRejected[] = R"({"state":5,"position":-1})";
++#if BUILDFLAG(IS_ANDROID)
++  auto& frame = render_frame_host();
++  const GURL& page = frame.GetLastCommittedURL();
++  auto* contents = content::WebContents::FromRenderFrameHost(&render_frame_host());
++  const bool tv_page = page.SchemeIs("https") &&
++      page.host_piece() == "www.youtube.com" && page.EffectiveIntPort() == 443 &&
++      (page.path_piece() == "/tv" || page.path_piece() == "/tv/") &&
++      frame.IsInPrimaryMainFrame() && frame.IsActive() && contents &&
++      contents->GetVisibility() == content::Visibility::VISIBLE;
++  if (!tv_page || operation < 0 || operation > 3 || url.size() > 4096 ||
++      (operation != 0 && !url.empty()) ||
++      !std::isfinite(rate) || rate < 0.25f || rate > 2.0f ||
++      !std::isfinite(level) || level < 0.0f || level > 1.0f ||
++      seek_ms < -1 || seek_ms > 86400000) {
++    // Cleanup is allowed even after the document is concealed.
++    if (!tv_page && playback_owner_ != 0) {
++      auto* env = AttachCurrentThread();
++      Java_YandexVoicePlayer_command(
++          env, playback_owner_, 2, base::android::ConvertUTF8ToJavaString(env, ""),
++          false, -1, 1.0f, 0.0f);
++      playback_owner_ = 0;
++    }
++    std::move(callback).Run(kRejected);
++    return;
++  }
++  if (operation == 0) {
++    const GURL track(url);
++    const auto now = base::TimeTicks::Now();
++    if (!track.is_valid() || !track.SchemeIs("https") ||
++        track.host_piece() != "vtrans.s3-private.mds.yandex.net" ||
++        track.has_port() || track.has_username() || track.has_password() ||
++        track.has_ref() || track.path_piece() == "/" ||
++        (!last_playback_open_.is_null() &&
++         now - last_playback_open_ < base::Milliseconds(400))) {
++      std::move(callback).Run(kRejected);
++      return;
++    }
++    static std::atomic<int64_t> next_owner{1};
++    playback_owner_ = next_owner.fetch_add(1, std::memory_order_relaxed);
++    last_playback_open_ = now;
++  } else if (playback_owner_ == 0) {
++    std::move(callback).Run(operation == 2 ? R"({"state":0,"position":-1})" :
++                                           kRejected);
++    return;
++  }
++  auto* env = AttachCurrentThread();
++  const uint64_t packed = static_cast<uint64_t>(Java_YandexVoicePlayer_command(
++      env, playback_owner_, operation,
++      base::android::ConvertUTF8ToJavaString(env, url), play, seek_ms, rate, level));
++  if (operation == 2) playback_owner_ = 0;
++  base::Value::Dict snapshot;
++  snapshot.Set("state", static_cast<int>(packed >> 32));
++  snapshot.Set("position", static_cast<int32_t>(packed & 0xffffffff));
++  std::move(callback).Run(base::WriteJson(snapshot).value_or(kRejected));
++#else
++  std::move(callback).Run(kRejected);
++#endif
++}
+ 
+ void H5vccTizentubeImpl::RequestYandexVoice(
+     const std::string& payload,
+diff --git a/cobalt/browser/h5vcc_tizentube/h5vcc_tizentube_impl.h b/cobalt/browser/h5vcc_tizentube/h5vcc_tizentube_impl.h
+index 8ff6515ca7..cf8ec4a907 100644
+--- a/cobalt/browser/h5vcc_tizentube/h5vcc_tizentube_impl.h
++++ b/cobalt/browser/h5vcc_tizentube/h5vcc_tizentube_impl.h
+@@ -15,6 +15,7 @@
+ #ifndef COBALT_BROWSER_H5VCC_TIZENTUBE_H5VCC_TIZENTUBE_IMPL_H_
+ #define COBALT_BROWSER_H5VCC_TIZENTUBE_H5VCC_TIZENTUBE_IMPL_H_
+ 
++#include <cstdint>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -54,6 +55,9 @@ class H5vccTizentubeImpl
+   void SetFrameRate(float frame_rate) override;
+   ~H5vccTizentubeImpl() override;
+   void RequestYandexVoice(const std::string& payload, RequestYandexVoiceCallback callback) override;
++  void ControlYandexVoice(int32_t operation, const std::string& url,
++      bool play, int32_t seek_ms, float rate, float level,
++      ControlYandexVoiceCallback callback) override;
+   void SetUserAgent(const std::string& user_agent) override;
+ 
+  private:
+@@ -64,6 +68,8 @@ class H5vccTizentubeImpl
+   std::unique_ptr<network::SimpleURLLoader> loader_;
+   base::TimeTicks voice_window_;
+   unsigned voice_requests_ = 0;
++  int64_t playback_owner_ = 0;
++  base::TimeTicks last_playback_open_;
+   base::WeakPtrFactory<H5vccTizentubeImpl> weak_factory_{this};
+ };
+ 
+diff --git a/cobalt/browser/h5vcc_tizentube/public/mojom/h5vcc_tizentube.mojom b/cobalt/browser/h5vcc_tizentube/public/mojom/h5vcc_tizentube.mojom
+index dbbb5e53a7..959fde4c2f 100644
+--- a/cobalt/browser/h5vcc_tizentube/public/mojom/h5vcc_tizentube.mojom
++++ b/cobalt/browser/h5vcc_tizentube/public/mojom/h5vcc_tizentube.mojom
+@@ -22,4 +22,6 @@ interface H5vccTizentube {
+   SetFrameRate(float frame_rate);
+   SetUserAgent(string user_agent);
+   RequestYandexVoice(string payload) => (string response);
++  ControlYandexVoice(int32 operation, string url, bool play, int32 seek_ms,
++                     float rate, float level) => (string snapshot);
+ };
+diff --git a/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.cc b/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.cc
+index 1f515e6bfe..480ae6deee 100644
+--- a/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.cc
++++ b/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.cc
+@@ -120,6 +120,23 @@ ScriptPromise<IDLString> H5vccTizenTube::RequestYandexVoice(
+   return promise;
+ }
+ 
++ScriptPromise<IDLString> H5vccTizenTube::ControlYandexVoice(
++    ScriptState* script_state, int32_t operation, const String& url,
++    bool play, int32_t seek_ms, float rate, float level) {
++  auto* resolver = MakeGarbageCollected<ScriptPromiseResolver<IDLString>>(script_state);
++  auto promise = resolver->Promise();
++  if (!EnsureReceiverIsBound()) {
++    resolver->Resolve(String(R"({"state":5,"position":-1})"));
++    return promise;
++  }
++  service_->ControlYandexVoice(
++      operation, url, play, seek_ms, rate, level, WTF::BindOnce(
++          [](ScriptPromiseResolver<IDLString>* completion, const String& snapshot) {
++            completion->Resolve(snapshot);
++          }, WrapPersistent(resolver)));
++  return promise;
++}
++
+ bool H5vccTizenTube::EnsureReceiverIsBound() {
+   if (service_.is_bound()) {
+     return true;
+diff --git a/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.h b/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.h
+index 593ccecd9c..68ac1bf366 100644
+--- a/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.h
++++ b/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.h
+@@ -58,6 +58,9 @@ class MODULES_EXPORT H5vccTizenTube final
+ 
+   void SetFrameRate(float frame_rate);
+   void EnterPIP();
++  ScriptPromise<IDLString> ControlYandexVoice(
++      ScriptState*, int32_t operation, const String& url, bool play,
++      int32_t seek_ms, float rate, float level);
+   ScriptPromise<IDLString> RequestYandexVoice(ScriptState*, const WTF::String& payload);
+   bool SetUserAgent(ScriptState* script_state,
+                     const WTF::String& user_agent,
+diff --git a/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.idl b/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.idl
+index 730fb225de..a05c3770c7 100644
+--- a/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.idl
++++ b/third_party/blink/renderer/modules/cobalt/h5vcc_tizen_tube/h_5_vcc_tizen_tube.idl
+@@ -26,6 +26,8 @@ interface H5vccTizenTube {
+   void SetFrameRate(float frame_rate);
+   void EnterPIP();
+   [CallWith=ScriptState] Promise<DOMString> RequestYandexVoice(DOMString payload);
++  [CallWith=ScriptState] Promise<DOMString> ControlYandexVoice(long operation,
++      DOMString url, boolean play, long seek_ms, float rate, float level);
+   [CallWith=ScriptState, RaisesException]
+   boolean SetUserAgent(DOMString user_agent);
+   [CallWith=ScriptState, RaisesException]

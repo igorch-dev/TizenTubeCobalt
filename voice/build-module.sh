@@ -11,5 +11,5 @@ git -C "$dest" apply --check "$here/patches/tizentube-voice.patch"
 git -C "$dest" apply "$here/patches/tizentube-voice.patch"
 cd "$dest/mods"
 npm ci --ignore-scripts --legacy-peer-deps
-node --test test/yandexVoice*.test.js
+node --test test/yandexVoice*.test.js features/yandexNativeAudio.test.js
 npm run build

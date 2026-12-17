@@ -1,12 +1,191 @@
+diff --git a/mods/features/yandexNativeAudio.js b/mods/features/yandexNativeAudio.js
+new file mode 100644
+index 0000000..bb39917
+--- /dev/null
++++ b/mods/features/yandexNativeAudio.js
+@@ -0,0 +1,104 @@
++// SPDX-License-Identifier: GPL-3.0-only
++// Adapter for the narrow Android MediaPlayer bridge, not an HTML media element.
++let chain = Promise.resolve();
++const send = (call, ...args) => {
++    const next = chain.then(() => call(...args));
++    chain = next.catch(() => {});
++    return next.then(value => JSON.parse(value));
++};
++const bound = (x, min, max) => Math.min(max, Math.max(min, x));
++export function createNativeVoiceAudio(call, schedule = setInterval, cancel = clearInterval, now = () => performance.now()) {
++    const events = new EventTarget();
++    let source = "", epoch = 0, timer, busy = false, dirty = false, want = false,
++        state = 0, position = 0, sampledAt = 0, seek = -1, seekGuardUntil = 0, rate = 1, muted = false, volume = 1, waiters = [];
++    function settled(error) {
++        const old = waiters;
++        waiters = [];
++        for (const [yes, no] of old) error ? no(error) : yes();
++    }
++    function publish(next, pos) {
++        const prev = state;
++        state = next;
++        if (pos >= 0) { position = pos/1000; sampledAt = now(); }
++        if ((next === 2 || next === 3) && prev < 2) events.dispatchEvent(new Event("loadedmetadata"));
++        if (next === 3) {
++            settled();
++            seekGuardUntil = 0;
++            if (prev !== 3) events.dispatchEvent(new Event("playing"));
++        }
++        if (next === 4 || next === 5 || next === 0) {
++            settled(new Error("Native playback stopped"));
++            if (timer !== undefined) cancel(timer);
++            timer = undefined;
++            events.dispatchEvent(new Event(next === 4 ? "ended" : "error"));
++        }
++    }
++    async function flush(open = false) {
++        if (busy || !source) return;
++        busy = true;
++        const id = epoch;
++        const op = open ? 0 : dirty ? 1 : 3;
++        const move = seek;
++        if (op === 1) { dirty = false; seek = -1; }
++        try {
++            const snapshot = await send(call, op, open ? source : "", want, move, rate, muted ? 0 : volume);
++            if (id !== epoch) return;
++            if (!Number.isInteger(snapshot.state) || snapshot.state < 0 || snapshot.state > 5 ||
++                !Number.isInteger(snapshot.position)) throw new Error("Invalid snapshot");
++            publish(snapshot.state, snapshot.position);
++        } catch { if (id === epoch) publish(5, -1); }
++        finally {
++            busy = false;
++            if (dirty && source && id === epoch && state > 0 && state < 4) void flush();
++        }
++    }
++    function change() { dirty = true; if (state > 0 && state < 4) void flush(); }
++    return {
++        addEventListener: events.addEventListener.bind(events),
++        removeEventListener: events.removeEventListener.bind(events),
++        get src() { return source; },
++        set src(x) { source = x; },
++        set preload(_) {},
++        get duration() { return NaN; },
++        get readyState() { return state === 2 || state === 3 ? 2 : 0; },
++        get paused() { return state !== 3; },
++        // Bridge snapshots are polled; estimate the head between samples
++        // rather than treating IPC latency as a playback drift.
++        get currentTime() {
++            if (seek >= 0) return seek/1000;
++            return position + (state === 3 && want
++                ? bound((now() - sampledAt)/1000,0,.65)*rate : 0);
++        },
++        get seeking() { return seek >= 0 || now() < seekGuardUntil; },
++        set currentTime(x) {
++            if (Number.isFinite(x)) { seek = Math.round(bound(x,0,86400)*1000); position=seek/1000; sampledAt=now(); seekGuardUntil=sampledAt+1200; change(); }
++        },
++        get playbackRate() { return rate; },
++        set playbackRate(x) { if (Number.isFinite(x)) { const y=bound(x,.25,2); if (rate!==y) { rate=y; change(); } } },
++        get volume() { return volume; },
++        set volume(x) { if (Number.isFinite(x)) { const y=bound(x,0,1); if(volume!==y){volume=y;change();} } },
++        get muted() { return muted; },
++        set muted(x) { if(muted!==!!x){muted=!!x;change();} },
++        load() {
++            if (!source || timer !== undefined) return;
++            timer = schedule(() => void flush(), 400);
++            void flush(true);
++        },
++        pause() { if (want) { want = false; change(); } settled(); },
++        play() {
++            if (state === 3) return Promise.resolve();
++            if (state >= 4 || !source) return Promise.reject(new Error("Native audio unavailable"));
++            const result = new Promise((yes,no)=>waiters.push([yes,no]));
++            if (!want) { want = true; change(); }
++            return result;
++        },
++        removeAttribute(name) {
++            if (name !== "src" || !source) return;
++            source = ""; epoch++;
++            if (timer !== undefined) cancel(timer);
++            timer = undefined;
++            settled();
++            void send(call,2,"",false,-1,1,0).catch(()=>{});
++        },
++    };
++}
+\ No newline at end of file
+diff --git a/mods/features/yandexNativeAudio.test.js b/mods/features/yandexNativeAudio.test.js
+new file mode 100644
+index 0000000..8460785
+--- /dev/null
++++ b/mods/features/yandexNativeAudio.test.js
+@@ -0,0 +1,61 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import {createNativeVoiceAudio} from "./yandexNativeAudio.js";
++const turn=()=>new Promise(resolve=>setImmediate(resolve));
++function fixture() {
++    const calls=[];
++    let tick, state=1, position=0, pending, stop;
++    const player=createNativeVoiceAudio(async (...args) => {
++        calls.push(args);
++        if (pending) await pending;
++        return JSON.stringify({state:args[0]===2?0:state, position});
++    }, fn => (tick=fn,1), ()=>{tick=null;});
++    return {player,calls,step:async(s,pos=0)=>{state=s;position=pos;tick?.();await turn();},
++        unblock:()=>{pending=null;stop?.();}, block:()=>{pending=new Promise(r=>stop=r);}};
++}
++test("native adapter opens once and emits readiness and actual playback",async()=>{
++    const f=fixture(), a=f.player, ev=[];
++    for(const n of ["loadedmetadata","playing"])a.addEventListener(n,()=>ev.push(n));
++    a.src="https://test.invalid/a"; a.load(); a.load();
++    await turn(); assert.deepEqual(f.calls.map(x=>x[0]),[0]);
++    await f.step(2,1000); assert.equal(a.readyState,2); assert.equal(a.currentTime,1);
++    const playing=a.play();
++    await turn(); assert.equal(f.calls.at(-1)[2],true);
++    await f.step(3,1500); await playing;
++    assert.deepEqual(ev,["loadedmetadata","playing"]); assert.equal(a.paused,false);
++    a.removeAttribute("src"); await turn(); assert.equal(f.calls.at(-1)[0],2);
++});
++test("native adapter forwards seek and level, including mute and pause",async()=>{
++    const f=fixture(),a=f.player;
++    a.src="https://test.invalid/a"; a.load(); await turn(); await f.step(2);
++    a.currentTime=12.345; a.muted=true; a.playbackRate=1.5; const playing=a.play();
++    await turn(); await f.step(3,12345); await playing;
++    assert.ok(f.calls.some(x=>x[0]===1&&x[3]===12345));
++    assert.ok(f.calls.some(x=>x[0]===1&&x[4]===1.5&&x[5]===0));
++    a.pause(); await turn(); assert.equal(f.calls.at(-1)[2],false);
++    a.removeAttribute("src"); await turn();
++});
++test("late result after stop cannot revive old audio",async()=>{
++    const f=fixture(),a=f.player;let events=0;
++    a.addEventListener("playing",()=>events++);
++    f.block();a.src="https://test.invalid/a";a.load();await turn();
++    a.removeAttribute("src"); f.unblock();await turn();await turn();
++    assert.equal(events,0); assert.deepEqual(f.calls.map(x=>x[0]),[0,2]);
++});
++test("native errors surface on the ordinary controller path",async()=>{
++    const f=fixture(),a=f.player;let errors=0;a.addEventListener("error",()=>errors++);
++    a.src="https://test.invalid/a";a.load();await turn();
++    await f.step(5);
++    assert.equal(errors,1); assert.equal(a.readyState,0);
++    a.removeAttribute("src");await turn();
++});test("native head extrapolates only while playing and holds seek in flight",async()=>{
++    let tick, time=1000, state=1, pos=0;
++    const player=createNativeVoiceAudio(async (op)=>JSON.stringify({state:op===2?0:state,position:pos}),fn=>(tick=fn,1),()=>{},()=>time);
++    player.src="https://test.invalid/a";player.load();await turn();
++    state=2;pos=10000;tick();await turn();
++    const playing=player.play();await turn();
++    state=3;tick();await turn();await playing;
++    time+=300;assert.ok(Math.abs(player.currentTime-10.3)<.001);
++    player.currentTime=20;assert.equal(player.seeking,true);assert.equal(player.currentTime,20);
++    player.removeAttribute("src");await turn();
++});
 diff --git a/mods/features/yandexVoice.js b/mods/features/yandexVoice.js
 new file mode 100644
-index 0000000..62b4fc6
+index 0000000..06a9194
 --- /dev/null
 +++ b/mods/features/yandexVoice.js
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,106 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +import VOTClient from "@vot.js/core/client";
 +import { createVoiceOver } from "./yandexVoiceController.js";
++import { createNativeVoiceAudio } from "./yandexNativeAudio.js";
 +
 +const endpoint = "https://api.browser.yandex.ru";
 +const paths = new Set(["/session/create", "/video-translation/translate"]);
@@ -16,7 +195,12 @@ index 0000000..62b4fc6
 +export const hasYandexVoice = () =>
 +    typeof window.h5vcc?.tizentube?.RequestYandexVoice === "function";
 +
-+function asBase64(source) {
++export async function asBase64(source) {
++    // vot.js uses a Blob for protobuf requests in browser builds.
++    if (typeof Blob !== "undefined" && source instanceof Blob) {
++        if (source.size < 1 || source.size > 16384) throw Error("Request too large");
++        source = await source.arrayBuffer();
++    }
 +    if (!ArrayBuffer.isView(source) && !(source instanceof ArrayBuffer)) throw Error("Unexpected request body");
 +    const bytes = ArrayBuffer.isView(source) ?
 +        new Uint8Array(source.buffer, source.byteOffset, source.byteLength) : new Uint8Array(source);
@@ -35,7 +219,7 @@ index 0000000..62b4fc6
 +        if (allowedHeaders.has(key)) headers[key] = value;
 +    });
 +    const data = await window.h5vcc.tizentube.RequestYandexVoice(JSON.stringify({
-+        path: url.pathname, headers, body: asBase64(init.body),
++        path: url.pathname, headers, body: await asBase64(init.body),
 +    }));
 +    const response = JSON.parse(data);
 +    if (response.status < 200 || response.status > 599 || typeof response.body !== "string" ||
@@ -54,16 +238,18 @@ index 0000000..62b4fc6
 +        duration: Number.isFinite(video.duration) ? video.duration : undefined};
 +}
 +
-+const messages = {
-+    loading: "Готовлю русскую озвучку…",
-+    on: "Озвучка включена",
-+    off: "Озвучка выключена",
-+    "no-video": "Сначала открой видео",
-+    "live-unsupported": "В этой версии перевод прямых эфиров не поддерживается",
-+    "not-ready": "Яндекс ещё готовит перевод",
-+    "request-error": "Не удалось получить перевод от Яндекса",
-+    "audio-error": "Не удалось воспроизвести дорожку",
-+};
++export function voiceFailureMessage(status) {
++    switch (status) {
++        case "no-video":
++        case "live-unsupported":
++        case "not-ready":
++        case "request-error":
++        case "audio-error":
++            return "Не удалось включить перевод";
++        default:
++            return null;
++    }
++}
 +
 +let controller;
 +export function toggleYandexVoice(showToast) {
@@ -72,7 +258,12 @@ index 0000000..62b4fc6
 +        const client = new VOTClient({fetchFn: voiceTransport});
 +        controller = createVoiceOver({
 +            getVideo: currentVideo,
-+            createAudio: () => new Audio(),
++            createAudio: () => {
++                const bridge = window.h5vcc?.tizentube;
++                return typeof bridge?.ControlYandexVoice === "function"
++                    ? createNativeVoiceAudio(bridge.ControlYandexVoice.bind(bridge))
++                    : new Audio();
++            },
 +            requestTrack: async ({id, duration}, signal) => {
 +                if (signal.aborted) return null;
 +                return client.translateVideo({
@@ -81,17 +272,28 @@ index 0000000..62b4fc6
 +                    requestLang:"en", responseLang:"ru", shouldSendFailedAudio:false,
 +                });
 +            },
-+            onStatus: status => showToast("Яндекс Озвучка", messages[status] ?? status),
++            onStatus: (status, remainingSeconds) => {
++                window.dispatchEvent(new CustomEvent("tt-yandex-voice-status", {detail:{status, remainingSeconds}}));
++                const failure = voiceFailureMessage(status);
++                if (failure) showToast("Яндекс Озвучка", failure);
++            },
++        });
++    }
++    if (!window.__ttYandexVoiceLifecycle) {
++        window.__ttYandexVoiceLifecycle = true;
++        window.addEventListener("pagehide", () => controller?.stop());
++        document.addEventListener("visibilitychange", () => {
++            if (document.hidden) controller?.stop();
 +        });
 +    }
 +    void controller.toggle();
 +}
 diff --git a/mods/features/yandexVoiceController.js b/mods/features/yandexVoiceController.js
 new file mode 100644
-index 0000000..a8a522f
+index 0000000..8629338
 --- /dev/null
 +++ b/mods/features/yandexVoiceController.js
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,163 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +// Playback lifecycle follows the same principles as the public anddea/COOLak
 +// implementation: bind to the current video, ignore stale results and align seeks.
@@ -99,6 +301,8 @@ index 0000000..a8a522f
 +
 +const youtubeId = /^[a-zA-Z0-9_-]{11}$/;
 +const duckVolume = 0.18;
++// anddea corrects only a real seek or a large drift, not ordinary clock jitter.
++const seekDriftThreshold = 20;
 +
 +export function approvedAudioUrl(raw) {
 +    try {
@@ -107,6 +311,34 @@ index 0000000..a8a522f
 +            url.hostname === "vtrans.s3-private.mds.yandex.net") return url.href;
 +    } catch {}
 +    return null;
++}
++
++
++function waitForRetry(ms, signal) {
++    return new Promise(resolve => {
++        if (signal.aborted) { resolve(); return; }
++        const done = () => { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); };
++        const timer = setTimeout(done, ms);
++        signal.addEventListener("abort", done, {once:true});
++    });
++}
++
++export async function awaitVoiceTrack(track, signal, reportStatus, wait = waitForRetry, now = Date.now) {
++    const limit = now() + 15 * 60 * 1000;
++    for (let attempt = 0; attempt < 60 && !signal.aborted && now() < limit; attempt++) {
++        const result = await track();
++        if (signal.aborted) return null;
++        if (result?.translated === true) return result;
++        // WAITING and LONG_WAITING are provider-side preparation. Do not retry
++        // AUDIO_REQUESTED (6): this client never uploads media back to Yandex.
++        if (result?.translated !== false || ![2,3].includes(result.status)) return result;
++        const seconds = Number.isFinite(result.remainingTime) && result.remainingTime > 0 &&
++            result.remainingTime <= 86400 ? result.remainingTime : null;
++        reportStatus("waiting", seconds);
++        const pause = Math.min(60, Math.max(5, seconds ?? 12))*1000;
++        await wait(Math.min(pause, Math.max(0, limit - now())), signal);
++    }
++    return signal.aborted ? null : {translated:false};
 +}
 +
 +export function createVoiceOver({getVideo, requestTrack, createAudio, onStatus = () => {},
@@ -132,7 +364,7 @@ index 0000000..a8a522f
 +            s.audio.load?.();
 +        }
 +        restore(s);
-+        if (status) onStatus(status);
++        onStatus(status ?? "idle");
 +    }
 +    function listen(s, target, type, fn) {
 +        target.addEventListener(type, fn);
@@ -148,13 +380,17 @@ index 0000000..a8a522f
 +        const {audio, video} = s;
 +        if (!audio) return;
 +        if (video.paused || s.waiting || video.seeking || video.readyState < 2) {
-+            if (!audio.paused) audio.pause();
++            s.align = true;
++            audio.pause();
 +            return;
 +        }
 +        if (!Number.isFinite(video.currentTime) || audio.readyState < 1) return;
 +        const target = Number.isFinite(audio.duration) && audio.duration > 0
 +            ? Math.min(video.currentTime, Math.max(0, audio.duration - 0.05)) : video.currentTime;
-+        if (Math.abs(audio.currentTime - target) > 0.35) audio.currentTime = target;
++        if (!audio.seeking && (s.align || Math.abs(audio.currentTime - target) > seekDriftThreshold)) {
++            s.align = false;
++            if (Math.abs(audio.currentTime - target) > 0.05) audio.currentTime = target;
++        }
 +        if (audio.playbackRate !== video.playbackRate) audio.playbackRate = video.playbackRate;
 +        audio.muted = !!video.muted;
 +        const level = s.ducked === null ? video.volume : s.original;
@@ -172,12 +408,13 @@ index 0000000..a8a522f
 +        if (!selected || !youtubeId.test(selected.id)) { onStatus("no-video"); return; }
 +        if (selected.isLive) { onStatus("live-unsupported"); return; }
 +        const s = { ...selected, abort: new AbortController(), audio: null, waiting: false,
-+            ducked: null, original: null, listeners: [], playPending: false };
++            ducked: null, original: null, listeners: [], playPending: false, align: true };
 +        current = s;
 +        s.timer = schedule(() => sync(s), 350);
 +        onStatus("loading");
 +        try {
-+            const result = await requestTrack(s, s.abort.signal);
++            const result = await awaitVoiceTrack(() => requestTrack(s, s.abort.signal), s.abort.signal,
++                (status, seconds) => { if (active(s)) onStatus(status, seconds); });
 +            if (!active(s)) return;
 +            sync(s);
 +            if (!active(s)) return;
@@ -190,12 +427,13 @@ index 0000000..a8a522f
 +            audio.volume = 1;
 +            for (const type of ["pause", "seeking", "waiting", "stalled"]) {
 +                listen(s, s.video, type, () => {
++                    s.align = true;
 +                    if (type !== "pause") s.waiting = true;
 +                    audio.pause();
 +                });
 +            }
 +            for (const type of ["playing", "seeked", "canplay"]) {
-+                listen(s, s.video, type, () => { s.waiting = false; sync(s); });
++                listen(s, s.video, type, () => { if (type === "seeked") s.align = true; s.waiting = false; sync(s); });
 +            }
 +            for (const type of ["ratechange", "timeupdate", "volumechange"]) listen(s, s.video, type, () => sync(s));
 +            for (const type of ["loadedmetadata", "canplay"]) listen(s, audio, type, () => sync(s));
@@ -219,264 +457,6 @@ index 0000000..a8a522f
 +    }
 +    return {toggle, stop};
 +}
-diff --git a/mods/package-lock.json b/mods/package-lock.json
-index a7d5b8d..d6669b6 100644
---- a/mods/package-lock.json
-+++ b/mods/package-lock.json
-@@ -12,6 +12,7 @@
-         "@babel/preset-env": "^7.22.9",
-         "@rollup/plugin-babel": "^6.0.3",
-         "@rollup/plugin-terser": "^0.4.3",
-+        "@vot.js/core": "3.2.5",
-         "core-js": "^3.46.0",
-         "esprima": "^4.0.1",
-         "estraverse": "^5.3.0",
-@@ -23,6 +24,7 @@
-         "whatwg-fetch": "^3.6.2"
-       },
-       "devDependencies": {
-+        "@babel/core": "7.28.0",
-         "@rollup/plugin-commonjs": "^29.0.0",
-         "@rollup/plugin-json": "^6.1.0",
-         "@rollup/plugin-node-resolve": "^16.0.3",
-@@ -33,7 +35,8 @@
-       "version": "2.3.0",
-       "resolved": "https://registry.npmjs.org/@ampproject/remapping/-/remapping-2.3.0.tgz",
-       "integrity": "sha512-30iZtAPgz+LTIYoeivqYo853f02jBYSd5uGnGpkFV0M3xOt9aN73erkgYAmZU43x4VfqcnLxW9Kpg3R5LC4YYw==",
--      "peer": true,
-+      "dev": true,
-+      "license": "Apache-2.0",
-       "dependencies": {
-         "@jridgewell/gen-mapping": "^0.3.5",
-         "@jridgewell/trace-mapping": "^0.3.24"
-@@ -43,11 +46,12 @@
-       }
-     },
-     "node_modules/@babel/code-frame": {
--      "version": "7.27.1",
--      "resolved": "https://registry.npmjs.org/@babel/code-frame/-/code-frame-7.27.1.tgz",
--      "integrity": "sha512-cjQ7ZlQ0Mv3b47hABuTevyTuYN4i+loJKGeV9flcCgIK37cCXRh+L1bd3iBHlynerhQ7BhCkn2BPbQUL+rGqFg==",
-+      "version": "7.29.20",
-+      "resolved": "https://registry.npmjs.org/@babel/code-frame/-/code-frame-7.29.20.tgz",
-+      "integrity": "sha512-ftjFDL2cqMzvvK/x59SijatQjZM4E3T3bPdE7SyLerjEKvoVwQ6KZHGNqadPM75GWCIWNf6oH5HhF+0zP1bVIA==",
-+      "license": "MIT",
-       "dependencies": {
--        "@babel/helper-validator-identifier": "^7.27.1",
-+        "@babel/helper-validator-identifier": "^7.29.20",
-         "js-tokens": "^4.0.0",
-         "picocolors": "^1.1.1"
-       },
-@@ -67,7 +71,8 @@
-       "version": "7.28.0",
-       "resolved": "https://registry.npmjs.org/@babel/core/-/core-7.28.0.tgz",
-       "integrity": "sha512-UlLAnTPrFdNGoFtbSXwcGFQBtQZJCNjaN6hQNP3UPvuNXT1i82N26KL3dZeIpNalWywr9IuQuncaAfUaS1g6sQ==",
--      "peer": true,
-+      "dev": true,
-+      "license": "MIT",
-       "dependencies": {
-         "@ampproject/remapping": "^2.2.0",
-         "@babel/code-frame": "^7.27.1",
-@@ -297,17 +302,19 @@
-       }
-     },
-     "node_modules/@babel/helper-string-parser": {
--      "version": "7.27.1",
--      "resolved": "https://registry.npmjs.org/@babel/helper-string-parser/-/helper-string-parser-7.27.1.tgz",
--      "integrity": "sha512-qMlSxKbpRlAridDExk92nSobyDdpPijUq2DW6oDnUqd0iOGxmQjyqhMIihI9+zv4LPyZdRje2cavWPbCbWm3eA==",
-+      "version": "7.29.20",
-+      "resolved": "https://registry.npmjs.org/@babel/helper-string-parser/-/helper-string-parser-7.29.20.tgz",
-+      "integrity": "sha512-sPRQqeKNPZPktD7DhGmytVyH0Ay2SSAMww5db18ElaHSYjeQAJU6sDteBQSNRK9lJyOMPReVD5AzsFDAE2vhew==",
-+      "license": "MIT",
-       "engines": {
-         "node": ">=6.9.0"
-       }
-     },
-     "node_modules/@babel/helper-validator-identifier": {
--      "version": "7.27.1",
--      "resolved": "https://registry.npmjs.org/@babel/helper-validator-identifier/-/helper-validator-identifier-7.27.1.tgz",
--      "integrity": "sha512-D2hP9eA+Sqx1kBZgzxZh0y1trbuU+JoDkiEwqhQ36nodYqJwyEIhPSdMNd7lOm/4io72luTPWH20Yda0xOuUow==",
-+      "version": "7.29.20",
-+      "resolved": "https://registry.npmjs.org/@babel/helper-validator-identifier/-/helper-validator-identifier-7.29.20.tgz",
-+      "integrity": "sha512-k1kpe/n+l8pQW3pgxjRZQbnesfk1DSQpVV7pQ98VEe0EtK4LD79cFg576z6epzA/5WsKv5Gm866TD2tkH2+kvA==",
-+      "license": "MIT",
-       "engines": {
-         "node": ">=6.9.0"
-       }
-@@ -334,24 +341,26 @@
-       }
-     },
-     "node_modules/@babel/helpers": {
--      "version": "7.27.6",
--      "resolved": "https://registry.npmjs.org/@babel/helpers/-/helpers-7.27.6.tgz",
--      "integrity": "sha512-muE8Tt8M22638HU31A3CgfSUciwz1fhATfoVai05aPXGor//CdWDCbnlY1yvBPo07njuVOCNGCSp/GTt12lIug==",
--      "peer": true,
-+      "version": "7.29.20",
-+      "resolved": "https://registry.npmjs.org/@babel/helpers/-/helpers-7.29.20.tgz",
-+      "integrity": "sha512-4XQ2h72x+yjcaUL1YSrHhd/OOzR5AKC6eIVS1goz1/4oGAMzRAyAiHPUKzHPmia/HWVna43J4IC148e6jEMIUg==",
-+      "dev": true,
-+      "license": "MIT",
-       "dependencies": {
--        "@babel/template": "^7.27.2",
--        "@babel/types": "^7.27.6"
-+        "@babel/template": "^7.29.17",
-+        "@babel/types": "^7.29.20"
-       },
-       "engines": {
-         "node": ">=6.9.0"
-       }
-     },
-     "node_modules/@babel/parser": {
--      "version": "7.28.0",
--      "resolved": "https://registry.npmjs.org/@babel/parser/-/parser-7.28.0.tgz",
--      "integrity": "sha512-jVZGvOxOuNSsuQuLRTh13nU0AogFlw32w/MT+LV6D3sP5WdbW61E77RnkbaO2dUvmPAYrBDJXGn5gGS6tH4j8g==",
-+      "version": "7.29.20",
-+      "resolved": "https://registry.npmjs.org/@babel/parser/-/parser-7.29.20.tgz",
-+      "integrity": "sha512-hp/uLQa2Si2A8J2gOh0q6rWHuJq3krhqPS9NiTUKj4VNZrnvNd+Dicy+Ot0uJTVKc63XLZnny0Rg9KdUZLvHKQ==",
-+      "license": "MIT",
-       "dependencies": {
--        "@babel/types": "^7.28.0"
-+        "@babel/types": "^7.29.20"
-       },
-       "bin": {
-         "parser": "bin/babel-parser.js"
-@@ -1348,13 +1357,14 @@
-       }
-     },
-     "node_modules/@babel/template": {
--      "version": "7.27.2",
--      "resolved": "https://registry.npmjs.org/@babel/template/-/template-7.27.2.tgz",
--      "integrity": "sha512-LPDZ85aEJyYSd18/DkjNh4/y1ntkE5KwUHWTiqgRxruuZL2F1yuHligVHLvcHY2vMHXttKFpJn6LwfI7cw7ODw==",
-+      "version": "7.29.17",
-+      "resolved": "https://registry.npmjs.org/@babel/template/-/template-7.29.17.tgz",
-+      "integrity": "sha512-D4nOLKOzIBwn7/Z78h3UPEwzFObmPVTukBJ9+63BijgMVeLj6mQ77FJb6YCZ4QBo6VjAk/yj4QnpKusTcBy6vA==",
-+      "license": "MIT",
-       "dependencies": {
--        "@babel/code-frame": "^7.27.1",
--        "@babel/parser": "^7.27.2",
--        "@babel/types": "^7.27.1"
-+        "@babel/code-frame": "^7.29.17",
-+        "@babel/parser": "^7.29.17",
-+        "@babel/types": "^7.29.17"
-       },
-       "engines": {
-         "node": ">=6.9.0"
-@@ -1378,17 +1388,24 @@
-       }
-     },
-     "node_modules/@babel/types": {
--      "version": "7.28.1",
--      "resolved": "https://registry.npmjs.org/@babel/types/-/types-7.28.1.tgz",
--      "integrity": "sha512-x0LvFTekgSX+83TI28Y9wYPUfzrnl2aT5+5QLnO6v7mSJYtEEevuDRN0F0uSHRk1G1IWZC43o00Y0xDDrpBGPQ==",
-+      "version": "7.29.20",
-+      "resolved": "https://registry.npmjs.org/@babel/types/-/types-7.29.20.tgz",
-+      "integrity": "sha512-Ba/6lOf3owPUZdMZL2e28M8VRCJ9MTC8Kni0sIdTAneihvp+frPRIuVDBMktmpx2Wpk74ZH7OYQ+SZq+KN58Kg==",
-+      "license": "MIT",
-       "dependencies": {
--        "@babel/helper-string-parser": "^7.27.1",
--        "@babel/helper-validator-identifier": "^7.27.1"
-+        "@babel/helper-string-parser": "^7.29.20",
-+        "@babel/helper-validator-identifier": "^7.29.20"
-       },
-       "engines": {
-         "node": ">=6.9.0"
-       }
-     },
-+    "node_modules/@bufbuild/protobuf": {
-+      "version": "2.17.0",
-+      "resolved": "https://registry.npmjs.org/@bufbuild/protobuf/-/protobuf-2.17.0.tgz",
-+      "integrity": "sha512-hcPkSz6D7MiTU/5VBBhK+kxaYDoOdQ6yJRFJ3kS8Nydp+VZXfg1vrpABKPNod8bXMufsVCmiUJVIKFzCzta4uw==",
-+      "license": "(Apache-2.0 AND BSD-3-Clause)"
-+    },
-     "node_modules/@jridgewell/gen-mapping": {
-       "version": "0.3.12",
-       "resolved": "https://registry.npmjs.org/@jridgewell/gen-mapping/-/gen-mapping-0.3.12.tgz",
-@@ -1604,6 +1621,36 @@
-       "dev": true,
-       "license": "MIT"
-     },
-+    "node_modules/@vot.js/core": {
-+      "version": "3.2.5",
-+      "resolved": "https://registry.npmjs.org/@vot.js/core/-/core-3.2.5.tgz",
-+      "integrity": "sha512-ztODRip8BBYSFjJbGFrHNxe6OodPvG/AdycrkvvBNlZ9WntYxqq2yYnX4dzgPt3R6UgdP0smljbFFfa9lXbkTw==",
-+      "license": "MIT",
-+      "dependencies": {
-+        "@vot.js/shared": "^3.2.5"
-+      },
-+      "engines": {
-+        "node": ">=18"
-+      },
-+      "peerDependencies": {
-+        "typescript": "^6.0.0"
-+      }
-+    },
-+    "node_modules/@vot.js/shared": {
-+      "version": "3.2.5",
-+      "resolved": "https://registry.npmjs.org/@vot.js/shared/-/shared-3.2.5.tgz",
-+      "integrity": "sha512-zV3b5ZRBq93aCcKSOEQO6VLx3z8RNdy2WVYNDCvLjwZzjLdHdXlmUgytb/+KAQztmM8jJiqFERmPk5/ufYHZ0Q==",
-+      "license": "MIT",
-+      "dependencies": {
-+        "@bufbuild/protobuf": "^2.0.0"
-+      },
-+      "engines": {
-+        "node": ">=18"
-+      },
-+      "peerDependencies": {
-+        "typescript": "^6.0.0"
-+      }
-+    },
-     "node_modules/acorn": {
-       "version": "8.15.0",
-       "resolved": "https://registry.npmjs.org/acorn/-/acorn-8.15.0.tgz",
-@@ -1722,7 +1769,8 @@
-       "version": "2.0.0",
-       "resolved": "https://registry.npmjs.org/convert-source-map/-/convert-source-map-2.0.0.tgz",
-       "integrity": "sha512-Kvp459HrV2FEJ1CAsi1Ku+MY3kasH19TFykTz2xWmMeq6bk2NU3XXvfJ+Q61m0xktWwt+1HSYf3JZsTms3aRJg==",
--      "peer": true
-+      "dev": true,
-+      "license": "MIT"
-     },
-     "node_modules/core-js": {
-       "version": "3.46.0",
-@@ -1864,7 +1912,8 @@
-       "version": "1.0.0-beta.2",
-       "resolved": "https://registry.npmjs.org/gensync/-/gensync-1.0.0-beta.2.tgz",
-       "integrity": "sha512-3hN7NaskYvMDLQY55gnW3NQ+mesEAepTqlg+VEbj7zzqEMBVNhzcGYYeqFo/TlYz6eQiFcp1HcsCZO+nGgS8zg==",
--      "peer": true,
-+      "dev": true,
-+      "license": "MIT",
-       "engines": {
-         "node": ">=6.9.0"
-       }
-@@ -1962,7 +2011,8 @@
-       "version": "2.2.3",
-       "resolved": "https://registry.npmjs.org/json5/-/json5-2.2.3.tgz",
-       "integrity": "sha512-XmOWe7eyHYH14cLdVPoyg+GOH3rYX++KpzrylJwSW98t3Nk+U8XOl8FWKOgwtzdb8lXGf6zYwDUzeHMWfxasyg==",
--      "peer": true,
-+      "dev": true,
-+      "license": "MIT",
-       "bin": {
-         "json5": "lib/cli.js"
-       },
-diff --git a/mods/package.json b/mods/package.json
-index 4206d64..e9fb08c 100644
---- a/mods/package.json
-+++ b/mods/package.json
-@@ -14,6 +14,7 @@
-     "@babel/preset-env": "^7.22.9",
-     "@rollup/plugin-babel": "^6.0.3",
-     "@rollup/plugin-terser": "^0.4.3",
-+    "@vot.js/core": "3.2.5",
-     "core-js": "^3.46.0",
-     "esprima": "^4.0.1",
-     "estraverse": "^5.3.0",
-@@ -25,6 +26,7 @@
-     "whatwg-fetch": "^3.6.2"
-   },
-   "devDependencies": {
-+    "@babel/core": "7.28.0",
-     "@rollup/plugin-commonjs": "^29.0.0",
-     "@rollup/plugin-json": "^6.1.0",
-     "@rollup/plugin-node-resolve": "^16.0.3",
 diff --git a/mods/resolveCommand.js b/mods/resolveCommand.js
 index 3d2d10d..df13b31 100644
 --- a/mods/resolveCommand.js
@@ -520,35 +500,16 @@ index 3d2d10d..df13b31 100644
              break;
          case 'SET_PLAYER_SPEED':
              const speed = Number(parameters);
-diff --git a/mods/rollup.config.js b/mods/rollup.config.js
-index 99ee7b2..be40295 100644
---- a/mods/rollup.config.js
-+++ b/mods/rollup.config.js
-@@ -8,8 +8,14 @@ import json from '@rollup/plugin-json';
- 
- export default {
-     input: "userScript.js",
--    output: { file: "../dist/userScript.js", format: "iife" },
-+    output: { file: "../dist/userScript.js", format: "iife", inlineDynamicImports: true },
-     plugins: [
-+        {
-+            name: 'browser-webcrypto-only',
-+            resolveId(id) { return id === 'node:crypto' ? '\0cobalt-webcrypto-only' : null; },
-+            load(id) { return id === '\0cobalt-webcrypto-only'
-+                ? 'export const subtle = globalThis.crypto?.subtle;' : null; },
-+        },
-         json(),
-         string({
-             include: "**/*.css",
 diff --git a/mods/test/yandexVoice.test.js b/mods/test/yandexVoice.test.js
 new file mode 100644
-index 0000000..44fdee3
+index 0000000..1963570
 --- /dev/null
 +++ b/mods/test/yandexVoice.test.js
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,121 @@
++import {asBase64} from "../features/yandexVoice.js";
 +import test from "node:test";
 +import assert from "node:assert/strict";
-+import {approvedAudioUrl, createVoiceOver} from "../features/yandexVoiceController.js";
++import {approvedAudioUrl, createVoiceOver, awaitVoiceTrack} from "../features/yandexVoiceController.js";
 +
 +const url = "https://vtrans.s3-private.mds.yandex.net/example";
 +class Media extends EventTarget {
@@ -629,20 +590,197 @@ index 0000000..44fdee3
 +    assert.equal(f.video.volume,.8);
 +    assert.equal(f.statuses.at(-1),"audio-error");
 +});
++
++
++test('waits using provider seconds and then returns the finished track', async () => {
++    const abort = new AbortController();
++    const results=[{translated:false,status:2,remainingTime:47},{translated:false,status:3,remainingTime:-1},{translated:true,url}];
++    const statuses=[], pauses=[];
++    const result=await awaitVoiceTrack(async()=>results.shift(),abort.signal,(...args)=>statuses.push(args),async ms=>pauses.push(ms));
++    assert.deepEqual(statuses,[['waiting',47],['waiting',null]]);
++    assert.deepEqual(pauses,[47000,12000]);
++    assert.equal(result.url,url);
++});
++test('does not upload source audio or continue after cancellation', async () => {
++    const abort = new AbortController();
++    let tries=0;
++    assert.equal((await awaitVoiceTrack(async()=>({translated:false,status:6}),abort.signal,()=>assert.fail(),()=>assert.fail())).status,6);
++    const result=await awaitVoiceTrack(async()=>{tries++;return {translated:false,status:2,remainingTime:1}},abort.signal,()=>{},async()=>{abort.abort()});
++    assert.equal(result,null);
++    assert.equal(tries,1);
++});
++test('native bridge preserves bounded VOT Blob protobuf bytes', async () => {
++    assert.equal(await asBase64(new Blob([Uint8Array.of(0,255,1)])),'AP8B');
++    assert.equal(await asBase64(Uint8Array.of(0,255,1)),'AP8B');
++    await assert.rejects(asBase64(new Blob([new Uint8Array(16385)])), /too large/);
++    await assert.rejects(asBase64('not protobuf'), /Unexpected/);
++});test("normal clock jitter never seeks the audio but a user seek and resume do", async () => {
++    const f=fixture();
++    await f.controller.toggle(); await flush();
++    f.audio.currentTime=20;
++    f.video.currentTime=21.4;f.tick();
++    assert.equal(f.audio.currentTime,20);
++    f.video.currentTime=22;f.video.dispatchEvent(new Event("seeked"));await flush();
++    assert.equal(f.audio.currentTime,22);
++    f.video.paused=true;f.video.dispatchEvent(new Event("pause"));
++    f.video.currentTime=23;f.video.paused=false;f.video.dispatchEvent(new Event("playing"));await flush();
++    assert.equal(f.audio.currentTime,23);
++    f.controller.stop();
++});
+diff --git a/mods/test/yandexVoiceButton.test.js b/mods/test/yandexVoiceButton.test.js
+new file mode 100644
+index 0000000..7efb32d
+--- /dev/null
++++ b/mods/test/yandexVoiceButton.test.js
+@@ -0,0 +1,72 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { voiceFailureMessage } from '../features/yandexVoice.js';
++import { addVoiceButton, attachVoiceAction, remainingLabel, voicePresentation, paintVoiceButton } from '../ui/yandexVoiceButton.js';
++
++test('places voice after Gemini without mutating native controls', () => {
++    const gemini = {type: 'TRANSPORT_CONTROLS_BUTTON_TYPE_YOUCHAT_BUTTON'};
++    const settings = {type: 'settings'};
++    const native = Object.freeze([gemini, settings]);
++    const renderer = {command: {customAction: {action: 'TT_YANDEX_VOICE'}}};
++    const result = addVoiceButton(native, renderer);
++    assert.deepEqual(result, [gemini, {type: 'TRANSPORT_CONTROLS_BUTTON_TYPE_TT_YANDEX_VOICE',
++      button: {buttonRenderer: renderer}}, settings]);
++    assert.equal(addVoiceButton(result, renderer), result);
++    assert.equal(addVoiceButton([settings], renderer).length, 2);
++    assert.equal(addVoiceButton(undefined, renderer), undefined);
++});
++
++
++test('wraps the real mounted actions method once', () => {
++    const gemini = {type:'TRANSPORT_CONTROLS_BUTTON_TYPE_YOUCHAT_BUTTON'};
++    class Controls {
++        props={data:{engagementActions:[gemini]}};
++        read=()=>this.props.data.engagementActions;
++    }
++    const a=new Controls();
++    assert.equal(attachVoiceAction(a, {native:true}),true);
++    assert.equal(attachVoiceAction(a, {native:false}),false);
++    assert.equal(a.read()[1].button.buttonRenderer.native,true);
++    assert.equal(a.props.data.engagementActions.length,1);
++    assert.equal(attachVoiceAction({}, {}),false);
++});
++test('shows only a supplied estimate as mm:ss', () => {
++    assert.equal(remainingLabel(null),'Готовлю');
++    assert.equal(remainingLabel(65.2),'1:06');
++    assert.equal(remainingLabel(-1),'0:00');
++});
++test("only active audio selects the button; pending shows inline time, not a notification", () => {
++    assert.deepEqual(voicePresentation("off",91), {busy:false,active:false,text:null});
++    assert.deepEqual(voicePresentation("waiting",65), {busy:true,active:false,text:"1:05"});
++    assert.deepEqual(voicePresentation("loading",null), {busy:true,active:false,text:"…"});
++    assert.deepEqual(voicePresentation("on",null), {busy:false,active:true,text:null});
++    for (const status of ["off","idle","loading","waiting","on"]) assert.equal(voiceFailureMessage(status),null);
++    const failures=["not-ready","request-error","audio-error","no-video","live-unsupported"];
++    assert.equal(new Set(failures.map(voiceFailureMessage)).size,1);
++    assert.ok(voiceFailureMessage("audio-error"));
++});
++test("inline timer temporarily hides only the icon and restores it on completion", () => {
++    const css = () => {
++        const styles=new Map();
++        return {setProperty(k,v,p=''){styles.set(k,[v,p]);},removeProperty(k){styles.delete(k);},
++          getPropertyValue(k){return styles.get(k)?.[0]??'';},getPropertyPriority(k){return styles.get(k)?.[1]??'';}};
++    };
++    const attrs=new Map(),icon={style:css()};
++    let badge;
++    const c={style:css(),closest:()=>null,contains:x=>x===c,
++      ownerDocument:{createElement(){return {style:css(),setAttribute(){},remove(){badge=null;}};}},
++      append(n){badge=n;},setAttribute(k,v){attrs.set(k,v);},querySelector(s){return s.includes('yt-icon')?icon:badge;}};
++    paintVoiceButton(c,"off",null,null);
++    assert.equal(attrs.get("aria-pressed"),"false");
++    assert.equal(c.style.getPropertyValue("background-color"),"transparent");
++    paintVoiceButton(c,"waiting",65,c);
++    assert.equal(badge.textContent,"1:05");
++    assert.equal(icon.style.getPropertyValue("visibility"),"hidden");
++    assert.equal(c.style.getPropertyValue("outline"),"2px solid rgba(255,255,255,.85)");
++    paintVoiceButton(c,"waiting",64,null);
++    assert.equal(badge.textContent,"1:04");
++    paintVoiceButton(c,"on",null,null);
++    assert.equal(badge,null);
++    assert.equal(icon.style.getPropertyValue("visibility"),"");
++    assert.equal(attrs.get("aria-pressed"),"true");
++});
+\ No newline at end of file
 diff --git a/mods/ui/customUI.js b/mods/ui/customUI.js
-index baddfc9..9fe199e 100644
+index baddfc9..f587cdb 100644
 --- a/mods/ui/customUI.js
 +++ b/mods/ui/customUI.js
-@@ -3,6 +3,8 @@
+@@ -3,8 +3,69 @@
  import { extractAssignedFunctions } from "../utils/ASTParser.js";
  import { configRead } from "../config.js";
  import { ButtonRenderer } from "./ytUI.js";
 +import { hasYandexVoice } from "../features/yandexVoice.js";
-+import { addVoiceButton } from "./yandexVoiceButton.js";
++import { addVoiceButton, attachVoiceAction, paintVoiceButton } from "./yandexVoiceButton.js";
  import { t } from 'i18next';
  
++
++const voiceButtonText = 'Яндекс Озвучка';
++let voiceStatus = null;
++let voiceDeadline = null;
++let timer = 0;
++const voiceRenderer = ButtonRenderer(false, voiceButtonText, 'TRANSLATE',
++    {customAction: {action: 'TT_YANDEX_VOICE'}});
++const watchPath = () => /^#\/watch(?:[?\/]|$)/.test(window.location.hash);
++
++function updateVoiceBadge() {
++    const row = document.querySelector('ytlr-player-actions-container');
++    const control = row?.querySelector('[aria-label="'+voiceButtonText+'"]');
++    const seconds = voiceDeadline === null ? null : (voiceDeadline - Date.now()) / 1000;
++    paintVoiceButton(control, watchPath() ? voiceStatus : null, seconds, document.activeElement);
++}
++
++function voiceStatusChanged(event) {
++    voiceStatus = event.detail?.status;
++    const seconds = event.detail?.remainingSeconds;
++    voiceDeadline = Number.isFinite(seconds) ? Date.now() + seconds * 1000 : null;
++    clearInterval(timer);
++    timer = ['loading','waiting'].includes(voiceStatus) ? setInterval(updateVoiceBadge, 1000) : 0;
++    updateVoiceBadge();
++}
++function observeVoicePanel() {
++    let observer, frame;
++    function inspect() {
++        frame = 0;
++        if (!watchPath() || !hasYandexVoice()) return;
++        const row = document.querySelector('ytlr-player-actions-container');
++        if (row && attachVoiceAction(row.__instance, voiceRenderer)) row.__instance.K?.({});
++        updateVoiceBadge();
++    }
++    function route() {
++        observer?.disconnect();
++        if (frame) cancelAnimationFrame(frame);
++        frame = 0;
++        if (!watchPath()) {
++            voiceStatus = null;
++            voiceDeadline = null;
++            clearInterval(timer);
++            timer = 0;
++            updateVoiceBadge();
++            return;
++        }
++        if (!document.body) return;
++        observer = new MutationObserver(() => {
++            if (!frame) frame = requestAnimationFrame(inspect);
++        });
++        observer.observe(document.querySelector('ytlr-watch-page') ?? document.body, {childList:true,subtree:true});
++        inspect();
++    }
++    document.addEventListener('focusin', updateVoiceBadge);
++    document.addEventListener('focusout', () => requestAnimationFrame(updateVoiceBadge));
++    window.addEventListener('hashchange', route);
++    window.addEventListener('tt-yandex-voice-status', voiceStatusChanged);
++    route();
++}
++
  function applyPatches() {
-@@ -63,12 +65,10 @@ function applyPatches() {
+     if (!window._yttv) return setTimeout(applyPatches, 250);
+     if (!document.querySelector('video')) return setTimeout(applyPatches, 250);
+@@ -63,12 +124,10 @@ function applyPatches() {
  
          const settingActionGroup = functions.find(func => {
              return func.rhs.includes('TRANSPORT_CONTROLS_BUTTON_TYPE_PLAYBACK_SETTINGS');
@@ -657,7 +795,7 @@ index baddfc9..9fe199e 100644
              inst[settingActionGroup] = function () {
                  const res = origSettingActionGroup.apply(this, arguments);
                  const idx = res.findIndex(item => item.type === 'TRANSPORT_CONTROLS_BUTTON_TYPE_PLAYBACK_SETTINGS');
-@@ -85,7 +85,7 @@ function applyPatches() {
+@@ -85,7 +144,7 @@ function applyPatches() {
                      return true;
                  }
              }
@@ -666,7 +804,7 @@ index baddfc9..9fe199e 100644
  
          const nextButtonName = functions.find(func => {
              if (func.rhs.includes('skipPreviousButton')) {
-@@ -95,9 +95,18 @@ function applyPatches() {
+@@ -95,9 +154,18 @@ function applyPatches() {
                      return true;
                  }
              }
@@ -687,7 +825,7 @@ index baddfc9..9fe199e 100644
  
          if (engagementActionButton && configRead('enableSpeedControlsButton')) {
              const origEngagementActionButton = inst[engagementActionButton];
-@@ -123,7 +132,7 @@ function applyPatches() {
+@@ -123,7 +191,7 @@ function applyPatches() {
              }
          }
  
@@ -696,7 +834,7 @@ index baddfc9..9fe199e 100644
              const origEngagementActionButton = inst[engagementActionButton];
              inst[engagementActionButton] = function () {
                  const res = origEngagementActionButton.apply(this, arguments);
-@@ -133,7 +142,7 @@ function applyPatches() {
+@@ -133,7 +201,7 @@ function applyPatches() {
              }
          }
          
@@ -705,46 +843,25 @@ index baddfc9..9fe199e 100644
              const origEngagementActionButton = inst[engagementActionButton];
              inst[engagementActionButton] = function () {
                  const res = origEngagementActionButton.apply(this, arguments);
-diff --git a/mods/userScript.js b/mods/userScript.js
-index f8a9c6e..fca3f39 100644
---- a/mods/userScript.js
-+++ b/mods/userScript.js
-@@ -17,7 +17,6 @@ import "./ui/settings.js";
- import "./ui/disableWhosWatching.js";
- import "./features/moreSubtitles.js";
- import "./features/captionStylePersistence.js";
--import "./features/updater.js";
- import "./features/pictureInPicture.js";
- import "./features/preferredVideoQuality.js";
- import "./features/videoQueuing.js";
-diff --git a/mods/test/yandexVoiceButton.test.js b/mods/test/yandexVoiceButton.test.js
-new file mode 100644
-index 0000000..e77aa64
---- /dev/null
-+++ b/mods/test/yandexVoiceButton.test.js
-@@ -0,0 +1,16 @@
-+import test from 'node:test';
-+import assert from 'node:assert/strict';
-+import { addVoiceButton } from '../ui/yandexVoiceButton.js';
-+
-+test('places voice after Gemini without mutating native controls', () => {
-+    const gemini = {type: 'TRANSPORT_CONTROLS_BUTTON_TYPE_YOUCHAT_BUTTON'};
-+    const settings = {type: 'settings'};
-+    const native = Object.freeze([gemini, settings]);
-+    const renderer = {command: {customAction: {action: 'TT_YANDEX_VOICE'}}};
-+    const result = addVoiceButton(native, renderer);
-+    assert.deepEqual(result, [gemini, {type: 'TRANSPORT_CONTROLS_BUTTON_TYPE_TT_YANDEX_VOICE',
-+      button: {buttonRenderer: renderer}}, settings]);
-+    assert.equal(addVoiceButton(result, renderer), result);
-+    assert.equal(addVoiceButton([settings], renderer).length, 2);
-+    assert.equal(addVoiceButton(undefined, renderer), undefined);
-+});
+@@ -183,8 +251,9 @@ function applyPatches() {
+ }
+ 
+ 
++function startPlayerMods() { observeVoicePanel(); applyPatches(); }
+ if (document.readyState === 'complete' || document.readyState === 'interactive') {
+-    applyPatches();
++    startPlayerMods();
+ } else {
+-    window.addEventListener('DOMContentLoaded', applyPatches);
++    window.addEventListener('DOMContentLoaded', startPlayerMods, {once:true});
+ }
+\ No newline at end of file
 diff --git a/mods/ui/yandexVoiceButton.js b/mods/ui/yandexVoiceButton.js
 new file mode 100644
-index 0000000..70a49b7
+index 0000000..5e8e0bd
 --- /dev/null
 +++ b/mods/ui/yandexVoiceButton.js
-@@ -0,0 +1,12 @@
+@@ -0,0 +1,88 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +const voiceType = 'TRANSPORT_CONTROLS_BUTTON_TYPE_TT_YANDEX_VOICE';
 +const geminiType = 'TRANSPORT_CONTROLS_BUTTON_TYPE_YOUCHAT_BUTTON';
@@ -757,3 +874,80 @@ index 0000000..70a49b7
 +    next.splice(gemini === -1 ? next.length : gemini + 1, 0, voice);
 +    return next;
 +}
++
++// Mount on the actual playback renderer: the YouTube runtime may have
++// captured the original constructor before _yttv was patched.
++const attached = new WeakSet();
++export function attachVoiceAction(instance, renderer) {
++    if (!instance || attached.has(instance)) return false;
++    const entry = Object.entries(Object.getOwnPropertyDescriptors(instance)).find(([, { value }]) =>
++        typeof value === "function" && /^\(\)\s*=>/.test(Function.prototype.toString.call(value)) &&
++        Function.prototype.toString.call(value).includes("this.props.data.engagementActions"));
++    if (!entry || !entry[1].writable) return false;
++    const [key, { value: original }] = entry;
++    instance[key] = function (...args) { return addVoiceButton(original.apply(this, args), renderer); };
++    attached.add(instance);
++    return true;
++}
++
++export function remainingLabel(seconds) {
++    if (!Number.isFinite(seconds)) return "Готовлю";
++    const n = Math.max(0, Math.ceil(seconds));
++    return Math.floor(n / 60) + ":" + String(n % 60).padStart(2, "0");
++}
++
++export function voicePresentation(status, seconds) {
++    const busy = status === "loading" || status === "waiting";
++    return {
++        busy,
++        active: status === "on",
++        text: busy ? (Number.isFinite(seconds) ? remainingLabel(seconds) : "…") : null,
++    };
++}
++
++const hiddenIcons = new WeakMap();
++export function paintVoiceButton(control, status, seconds, activeElement) {
++    if (!control) return;
++    const {busy, active, text} = voicePresentation(status, seconds);
++    const renderer = control.closest('ytlr-button-renderer');
++    const focused = !!activeElement && (activeElement === control ||
++        (renderer ?? control).contains(activeElement));
++    control.setAttribute('aria-pressed', String(active));
++    control.setAttribute('aria-busy', String(busy));
++    control.style.setProperty('background-color', active ? 'rgba(255,255,255,.24)' : 'transparent', 'important');
++    if (focused) {
++        control.style.setProperty('outline', '2px solid rgba(255,255,255,.85)', 'important');
++        control.style.setProperty('outline-offset', '-2px', 'important');
++    } else {
++        control.style.removeProperty('outline');
++        control.style.removeProperty('outline-offset');
++    }
++
++    const icon = control.querySelector('yt-button-graphic yt-icon');
++    const old = control.querySelector('[data-tt-voice-timer]');
++    if (!busy || !icon) {
++        old?.remove();
++        if (icon && hiddenIcons.has(icon)) {
++            const [value, priority] = hiddenIcons.get(icon);
++            if (value) icon.style.setProperty('visibility', value, priority);
++            else icon.style.removeProperty('visibility');
++            hiddenIcons.delete(icon);
++        }
++        return;
++    }
++    if (!hiddenIcons.has(icon)) {
++        hiddenIcons.set(icon, [icon.style.getPropertyValue('visibility'), icon.style.getPropertyPriority('visibility')]);
++    }
++    icon.style.setProperty('visibility', 'hidden', 'important');
++    const timer = old ?? control.ownerDocument.createElement('span');
++    if (!old) {
++        timer.setAttribute('data-tt-voice-timer','');
++        timer.setAttribute('aria-hidden','true');
++        timer.style.cssText = 'position:absolute;inset:0;display:grid;place-items:center;'+
++            'font:600 clamp(14px,1.18vw,22px)/1 Roboto,Arial,sans-serif;'+
++            'font-variant-numeric:tabular-nums;white-space:nowrap;pointer-events:none;color:inherit';
++        control.append(timer);
++    }
++    if (timer.textContent !== text) timer.textContent = text;
++}
+\ No newline at end of file

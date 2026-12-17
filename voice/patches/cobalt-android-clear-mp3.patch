@@ -1,0 +1,45 @@
+diff --git a/cobalt/renderer/cobalt_content_renderer_client.cc b/cobalt/renderer/cobalt_content_renderer_client.cc
+index 682aadb999..e06fe7626f 100644
+--- a/cobalt/renderer/cobalt_content_renderer_client.cc
++++ b/cobalt/renderer/cobalt_content_renderer_client.cc
+@@ -113,6 +113,10 @@ std::string GetMimeFromAudioType(const ::media::AudioType& type) {
+       return "audio/mp4; codecs=\"ac-3\"";
+     case ::media::AudioCodec::kEAC3:
+       return "audio/mp4; codecs=\"ec-3\"";
++#if BUILDFLAG(IS_ANDROID)
++    case ::media::AudioCodec::kMP3:
++      return "audio/mpeg; codecs=\"mp3\"";
++#endif
+     case ::media::AudioCodec::kOpus:
+       return "audio/webm; codecs=\"opus\"";
+     // TODO(b/375232937): Support IAMF
+diff --git a/starboard/android/shared/media_common.h b/starboard/android/shared/media_common.h
+index 89c8a957e1..8b2952bcf7 100644
+--- a/starboard/android/shared/media_common.h
++++ b/starboard/android/shared/media_common.h
+@@ -55,6 +55,10 @@ inline const char* SupportedAudioCodecToMimeType(
+   if (audio_codec == kSbMediaAudioCodecAac) {
+     return "audio/mp4a-latm";
+   }
++  // Android exposes ordinary MPEG Layer III via MediaCodec.
++  if (audio_codec == kSbMediaAudioCodecMp3) {
++    return "audio/mpeg";
++  }
+   if (audio_codec == kSbMediaAudioCodecOpus) {
+     return "audio/opus";
+   }
+diff --git a/starboard/android/shared/player_components_factory.cc b/starboard/android/shared/player_components_factory.cc
+index a6844811de..5d0a53465f 100644
+--- a/starboard/android/shared/player_components_factory.cc
++++ b/starboard/android/shared/player_components_factory.cc
+@@ -405,7 +405,9 @@ class PlayerComponentsFactory : public PlayerComponents::Factory {
+                               force_platform_opus_decoder)) {
+           return OpusAudioDecoder::Create(job_queue, audio_stream_info);
+         } else if (audio_stream_info.codec == kSbMediaAudioCodecAac ||
+-                   audio_stream_info.codec == kSbMediaAudioCodecOpus) {
++                   audio_stream_info.codec == kSbMediaAudioCodecOpus ||
++                   (audio_stream_info.codec == kSbMediaAudioCodecMp3 &&
++                    !SbDrmSystemIsValid(drm_system))) {
+           auto audio_decoder_impl = MediaCodecAudioDecoder::Create(
+               job_queue, audio_stream_info, drm_system,
+               enable_flush_during_seek);

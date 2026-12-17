@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Bundle the audited, repo-pinned module into an exact upstream revision."""
-import argparse, base64, hashlib, subprocess, textwrap
+import argparse, base64, hashlib, os, subprocess, tempfile, textwrap
 from pathlib import Path
 p=argparse.ArgumentParser()
 p.add_argument('checkout',type=Path)
@@ -16,9 +16,19 @@ bundle=a.bundle.read_bytes()
 if not 10000 < len(bundle) < 2000000 or b'RequestYandexVoice' not in bundle or b'node:crypto' in bundle:
     raise SystemExit('Invalid embedded voice bundle')
 patches=[str(root/'patches'/name) for name in (
-    'cobalt-yandex-voice-bridge.patch','cobalt-yandex-bundled-module.patch','cobalt-yandex-separate-app.patch')]
-for check in (['--check'],[]):
-    subprocess.run(['git','-C',a.checkout,'apply','--recount',*check,*patches],check=True)
+    'cobalt-yandex-voice-bridge.patch','cobalt-yandex-bundled-module.patch','cobalt-yandex-separate-app.patch',
+    'cobalt-android-clear-mp3.patch',
+    'cobalt-yandex-native-player.patch')]
+# Later patches intentionally build on the earlier Mojo and Android integration.
+# First validate the entire sequence without changing the working tree or real index.
+with tempfile.TemporaryDirectory(prefix='cobalt-voice-index-') as index_dir:
+    env = dict(os.environ, GIT_INDEX_FILE=str(Path(index_dir) / 'index'))
+    subprocess.run(['git', '-C', a.checkout, 'read-tree', 'HEAD'], env=env, check=True)
+    for patch in patches:
+        subprocess.run(['git', '-C', a.checkout, 'apply', '--cached', '--recount', patch],
+                       env=env, check=True)
+for patch in patches:
+    subprocess.run(['git', '-C', a.checkout, 'apply', '--recount', patch], check=True)
 header=a.checkout/'third_party/blink/renderer/core/dom/cobalt_bundled_tizentube.h'
 lines=textwrap.wrap(base64.b64encode(bundle).decode('ascii'),100)
 header.write_text('#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_DOM_COBALT_BUNDLED_TIZENTUBE_H_\n'
