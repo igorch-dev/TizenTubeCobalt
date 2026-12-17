@@ -1,0 +1,69 @@
+name: Publish verified staged Cobalt APK
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: Official stable tag, e.g. v2.0.3
+        required: true
+      apk_sha256:
+        description: SHA-256 of the tested APK staged in this repository's draft
+        required: true
+permissions:
+  contents: write
+concurrency:
+  group: cobalt-voice-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'igorch-dev/TizenTubeCobalt' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+      EXPECTED_SHA: ${{ inputs.apk_sha256 }}
+      SIGNER_SHA: ${{ vars.COBALT_SIGNER_SHA256 }}
+    steps:
+      - name: Verify the tested release staged in the fork
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$UPSTREAM_TAG" =~ ^v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]
+          [[ "$EXPECTED_SHA" =~ ^[a-fA-F0-9]{64}$ && "$SIGNER_SHA" =~ ^[a-fA-F0-9]{64}$ ]]
+          tag="voice-$UPSTREAM_TAG"
+          ref="$(gh api "repos/reisxd/TizenTubeCobalt/releases/tags/$UPSTREAM_TAG" --jq 'select(.draft == false and .prerelease == false) | .tag_name')"
+          [[ "$ref" == "$UPSTREAM_TAG" ]]
+          upstream="$(gh api "repos/reisxd/TizenTubeCobalt/commits/$UPSTREAM_TAG" --jq '.sha')"
+          [[ "$upstream" =~ ^[a-f0-9]{40}$ ]]
+          release="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,tagName,targetCommitish,assets)"
+          jq -e --arg tag "$tag" --arg commit "$GITHUB_SHA" '
+            .isDraft and (.isPrerelease | not) and .tagName == $tag and .targetCommitish == $commit
+            and ([.assets[].name] | sort) == ["CobaltVoice-arm64.apk","release-sha256.txt","upstream-revision.txt"]
+          ' <<<"$release" >/dev/null
+          tmp="$(mktemp -d "$RUNNER_TEMP/cobalt-stage.XXXXXX")"
+          cd "$tmp"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern CobaltVoice-arm64.apk --pattern release-sha256.txt --pattern upstream-revision.txt
+          for f in CobaltVoice-arm64.apk release-sha256.txt upstream-revision.txt; do test -f "$f" && test ! -L "$f"; done
+          [[ "$(cat upstream-revision.txt)" == "$upstream" ]]
+          printf '%s  CobaltVoice-arm64.apk\n' "${EXPECTED_SHA,,}" | sha256sum -c
+          sha256sum CobaltVoice-arm64.apk upstream-revision.txt | diff -u release-sha256.txt -
+          sdkmanager 'build-tools;36.0.0' > /dev/null
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          "$bt/aapt2" dump badging CobaltVoice-arm64.apk > badging.txt
+          version="${UPSTREAM_TAG#v}"
+          IFS=. read -r major minor patch <<<"$version"
+          code=$((10#$major * 1000000 + 10#$minor * 1000 + 10#$patch))
+          grep -Fq "package: name='io.igorch.cobalt.voice' versionCode='$code' versionName='$version'" badging.txt
+          grep -q "^native-code: 'arm64-v8a'" badging.txt
+          ! grep -q '^application-debuggable' badging.txt
+          "$bt/zipalign" -c -P 16 4 CobaltVoice-arm64.apk
+          "$bt/apksigner" verify --print-certs CobaltVoice-arm64.apk > signer.txt
+          actual="$(awk '/Signer #1 certificate SHA-256 digest:/ {print $NF}' signer.txt)"
+          [[ "${actual,,}" == "${SIGNER_SHA,,}" ]]
+      - name: Publish the verified draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$UPSTREAM_TAG" =~ ^v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]
+          gh release edit "voice-$UPSTREAM_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest

@@ -2,10 +2,10 @@ name: Voice module checks
 on:
   workflow_dispatch:
   pull_request:
-    paths: ['voice/**', '.github/workflows/voice-checks.yml']
+    paths: ['voice/**', '.github/workflows/voice-checks.yml', '.github/workflows/voice-upstream-release.yml', '.github/workflows/voice-publish-staged.yml']
   push:
     branches: [main]
-    paths: ['voice/**', '.github/workflows/voice-checks.yml']
+    paths: ['voice/**', '.github/workflows/voice-checks.yml', '.github/workflows/voice-upstream-release.yml', '.github/workflows/voice-publish-staged.yml']
 permissions:
   contents: read
 jobs:

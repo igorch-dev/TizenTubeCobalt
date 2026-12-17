@@ -100,7 +100,9 @@ jobs:
           keyfile="$(mktemp "$RUNNER_TEMP/cobalt-key.XXXXXX")"
           trap 'rm -f -- "$keyfile"' EXIT
           printf '%s' "$KEY_B64" | base64 -d > "$keyfile"
-          "$bt/apksigner" sign --ks "$keyfile" --ks-key-alias "$KEY_ALIAS" --ks-pass env:KEY_PASS --key-pass env:KEY_PASS --v4-signing-enabled false --out CobaltVoice-arm64.apk candidate.apk
+          "$bt/zipalign" -f -P 16 4 candidate.apk aligned.apk
+          "$bt/apksigner" sign --ks "$keyfile" --ks-key-alias "$KEY_ALIAS" --ks-pass env:KEY_PASS --key-pass env:KEY_PASS --v4-signing-enabled false --out CobaltVoice-arm64.apk aligned.apk
+          "$bt/zipalign" -c -P 16 4 CobaltVoice-arm64.apk
           "$bt/apksigner" verify --print-certs CobaltVoice-arm64.apk > signer.txt
           actual="$(awk '/Signer #1 certificate SHA-256 digest:/ {print $NF}' signer.txt)"
           [[ "${actual,,}" == "${SIGNER_SHA256,,}" ]]

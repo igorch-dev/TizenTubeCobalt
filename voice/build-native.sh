@@ -23,7 +23,7 @@ printf "target_os = ['android']\ntarget_cpu = ['x64', 'arm64']\n" >> .gclient
 gclient sync --no-history --nohooks --jobs 4 --revision "src@$sha"
 gclient runhooks
 test "$(git -C src rev-parse HEAD)" = "$sha"
-python3 "$root/prepare-ci.py" "$target/src" "$sha" "$target/module/dist/userScript.js"
+python3 "$root/prepare-ci.py" "$target/src" "$sha" "$target/module/dist/userScript.js" --upstream-version "$UPSTREAM_TAG"
 cd src
 export PATH="$target/src/third_party/depot_tools:$PATH"
 if ! test -s third_party/depot_tools/python3_bin_reldir.txt; then

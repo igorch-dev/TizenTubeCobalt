@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Bundle the audited, repo-pinned module into an exact upstream revision."""
-import argparse, base64, hashlib, os, subprocess, tempfile, textwrap
+import argparse, base64, hashlib, os, re, subprocess, tempfile, textwrap
 from pathlib import Path
 p=argparse.ArgumentParser()
 p.add_argument('checkout',type=Path)
 p.add_argument('revision')
 p.add_argument('bundle',type=Path)
+p.add_argument('--upstream-version',required=True)
 a=p.parse_args()
 root=Path(__file__).resolve().parent
 def git(*args):
@@ -41,10 +42,23 @@ def edit(path, old, new):
     if s.count(old)!=1:
         raise SystemExit(f'Expected exactly one occurrence in {path}')
     file.write_text(s.replace(old,new))
+version = re.fullmatch(r'v([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})', a.upstream_version)
+if version is None:
+    raise SystemExit('Invalid upstream version')
+major, minor, patch = (int(piece) for piece in version.groups())
+build = a.checkout/'cobalt/android/BUILD.gn'
+gn = build.read_text()
+for key, value in (('version_name', f'{major}.{minor}.{patch}'),
+                   ('version_code', str(major * 1000000 + minor * 1000 + patch))):
+    gn, count = re.subn(rf'(?m)^([ \t]*{key}[ \t]*=[ \t]*)"[^"\r\n]+"',
+                       lambda m: f'{m.group(1)}"{value}"', gn)
+    if count != 1:
+        raise SystemExit(f'Expected exactly one {key} in APK target')
+build.write_text(gn)
 edit('cobalt/android/BUILD.gn','io.igorch.cobalt.voicepreview','io.igorch.cobalt.voice')
 edit('cobalt/android/BUILD.gn','../../../../.android/debug.keystore','//out/voice-ci-signing/debug.keystore')
 manifest='cobalt/shell/android/shell_apk/AndroidManifest.xml.jinja2'
-edit(manifest,'Cobalt Voice Preview','Cobalt Voice')
+edit(manifest,'Cobalt Voice Preview','TizenTube Cobalt Voice')
 edit(manifest,'android:debuggable="true"','android:debuggable="false"')
 edit(manifest,'<profileable android:shell="true" android:enabled="true" />','')
 print('Pinned module SHA-256:',hashlib.sha256(bundle).hexdigest())
