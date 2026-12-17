@@ -176,14 +176,63 @@ index 0000000..8460785
 +    player.currentTime=20;assert.equal(player.seeking,true);assert.equal(player.currentTime,20);
 +    player.removeAttribute("src");await turn();
 +});
+diff --git a/mods/features/yandexPreferredVoice.js b/mods/features/yandexPreferredVoice.js
+new file mode 100644
+index 0000000..8c6ff79
+--- /dev/null
++++ b/mods/features/yandexPreferredVoice.js
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: GPL-3.0-only
++// This path never requests credentials, uploads source audio, or fabricates a countdown.
++export function createPreferredVoiceRequest(request, initialLanguage = "en") {
++    let lively = initialLanguage === "en";
++    let language = initialLanguage;
++    let correctedLanguage = false;
++    const started = new Set();
++    return async function getTrack(signal) {
++        for (let attempt=0; attempt<3 && !signal.aborted; attempt++) {
++            try {
++                const key = language + ":" + lively;
++                const firstRequest = !started.has(key);
++                started.add(key);
++                const r=await request({lively,language,firstRequest});
++                if (signal.aborted) return null;
++                if (r?.translated) return r;
++                if (r?.status===6 && !(Number.isFinite(r.remainingTime) && r.remainingTime > 0)) {
++                    if (lively) { lively=false; continue; }
++                    return {...r, failure:"provider-unavailable"};
++                }
++                return r;
++            } catch (e) {
++                if (signal.aborted) return null;
++                const code=e?.data?.status;
++                const detected=e?.data?.language;
++                if (code===0 && !correctedLanguage && typeof detected==="string" &&
++                    /^(?:en|de|es|fr|it|pt|zh|ja|ko|tr|kk|uz)$/.test(detected) && detected!==language) {
++                    language=detected;
++                    correctedLanguage=true;
++                    if (language!=="en") lively=false;
++                    continue;
++                }
++                if ((code===0||code===7) && lively) { lively=false; continue; }
++                if (code===0||code===7) return {translated:false,failure:"provider-unavailable"};
++                throw e;
++            }
++        }
++        return signal.aborted ? null : {translated:false,failure:"provider-unavailable"};
++    };
++}
+\ No newline at end of file
 diff --git a/mods/features/yandexVoice.js b/mods/features/yandexVoice.js
 new file mode 100644
-index 0000000..06a9194
+index 0000000..d0d0eff
 --- /dev/null
 +++ b/mods/features/yandexVoice.js
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,129 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +import VOTClient from "@vot.js/core/client";
++import { VideoTranslationResponse } from "@vot.js/shared/protos";
++import { createPreferredVoiceRequest } from "./yandexPreferredVoice.js";
 +import { createVoiceOver } from "./yandexVoiceController.js";
 +import { createNativeVoiceAudio } from "./yandexNativeAudio.js";
 +
@@ -210,7 +259,7 @@ index 0000000..06a9194
 +    return btoa(raw);
 +}
 +
-+export async function voiceTransport(input, init) {
++export async function voiceTransport(input, init, reportTranslation) {
 +    const url = new URL(input);
 +    if (url.origin !== endpoint || url.search || url.hash || !paths.has(url.pathname) ||
 +        (init?.method ?? "POST").toUpperCase() !== "POST" || !hasYandexVoice()) throw Error("Unsupported voice endpoint");
@@ -226,6 +275,12 @@ index 0000000..06a9194
 +        response.body.length > 180000) throw Error("Voice transport failed");
 +    if (response.status === 204 || response.status === 304) return new Response(null, {status: response.status});
 +    const bytes = Uint8Array.from(atob(response.body), character => character.charCodeAt(0));
++    if (reportTranslation && url.pathname === "/video-translation/translate" && response.status === 200) {
++        try {
++            const result = VideoTranslationResponse.decode(bytes);
++            reportTranslation({isLivelyVoice: result.isLivelyVoice === true});
++        } catch { /* The provider handles malformed responses. */ }
++    }
 +    return new Response(bytes, {status: response.status});
 +}
 +
@@ -240,6 +295,8 @@ index 0000000..06a9194
 +
 +export function voiceFailureMessage(status) {
 +    switch (status) {
++        case "provider-unavailable":
++            return "Для этого видео Яндекс не выдал перевод";
 +        case "no-video":
 +        case "live-unsupported":
 +        case "not-ready":
@@ -255,7 +312,7 @@ index 0000000..06a9194
 +export function toggleYandexVoice(showToast) {
 +    if (!hasYandexVoice()) return;
 +    if (!controller) {
-+        const client = new VOTClient({fetchFn: voiceTransport});
++        const attempts = new WeakMap();
 +        controller = createVoiceOver({
 +            getVideo: currentVideo,
 +            createAudio: () => {
@@ -266,11 +323,24 @@ index 0000000..06a9194
 +            },
 +            requestTrack: async ({id, duration}, signal) => {
 +                if (signal.aborted) return null;
-+                return client.translateVideo({
-+                    videoData: {videoId:id, host:"youtube", url:"https://www.youtube.com/watch?v="+id,
-+                        duration, detectedLanguage:"en"},
-+                    requestLang:"en", responseLang:"ru", shouldSendFailedAudio:false,
-+                });
++                let request = attempts.get(signal);
++                if (!request) {
++                    let actualLively = false;
++                    const client = new VOTClient({fetchFn: (input, config) =>
++                        voiceTransport(input, config, result => { actualLively = result.isLivelyVoice; })});
++                    request = createPreferredVoiceRequest(async ({lively, language, firstRequest}) => {
++                        actualLively = false;
++                        const response = await client.translateVideo({
++                            videoData: {videoId:id, host:"youtube", url:"https://www.youtube.com/watch?v="+id,
++                                duration, detectedLanguage:language},
++                            requestLang:language, responseLang:"ru", extraOpts:{useLivelyVoice:lively, firstRequest},
++                            shouldSendFailedAudio:false,
++                        });
++                        return {...response, isLivelyVoice:actualLively};
++                    });
++                    attempts.set(signal, request);
++                }
++                return request(signal);
 +            },
 +            onStatus: (status, remainingSeconds) => {
 +                window.dispatchEvent(new CustomEvent("tt-yandex-voice-status", {detail:{status, remainingSeconds}}));
@@ -290,7 +360,7 @@ index 0000000..06a9194
 +}
 diff --git a/mods/features/yandexVoiceController.js b/mods/features/yandexVoiceController.js
 new file mode 100644
-index 0000000..8629338
+index 0000000..6522469
 --- /dev/null
 +++ b/mods/features/yandexVoiceController.js
 @@ -0,0 +1,163 @@
@@ -331,7 +401,7 @@ index 0000000..8629338
 +        if (result?.translated === true) return result;
 +        // WAITING and LONG_WAITING are provider-side preparation. Do not retry
 +        // AUDIO_REQUESTED (6): this client never uploads media back to Yandex.
-+        if (result?.translated !== false || ![2,3].includes(result.status)) return result;
++        if (result?.translated !== false || (![2,3].includes(result.status) && !(result.status === 6 && result.remainingTime > 0))) return result;
 +        const seconds = Number.isFinite(result.remainingTime) && result.remainingTime > 0 &&
 +            result.remainingTime <= 86400 ? result.remainingTime : null;
 +        reportStatus("waiting", seconds);
@@ -419,7 +489,7 @@ index 0000000..8629338
 +            sync(s);
 +            if (!active(s)) return;
 +            const source = result?.translated === true ? approvedAudioUrl(result.url) : null;
-+            if (!source) { stop(result?.translated === false ? "not-ready" : "audio-error"); return; }
++            if (!source) { stop(result?.failure === "provider-unavailable" ? result.failure : (result?.translated === false ? "not-ready" : "audio-error")); return; }
 +            const audio = createAudio();
 +            s.audio = audio;
 +            audio.preload = "auto";
@@ -780,10 +850,11 @@ index 99ee7b2..be40295 100644
              include: "**/*.css",
 diff --git a/mods/test/yandexVoice.test.js b/mods/test/yandexVoice.test.js
 new file mode 100644
-index 0000000..1963570
+index 0000000..bddff6b
 --- /dev/null
 +++ b/mods/test/yandexVoice.test.js
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,159 @@
++import {createPreferredVoiceRequest} from "../features/yandexPreferredVoice.js";
 +import {asBase64} from "../features/yandexVoice.js";
 +import test from "node:test";
 +import assert from "node:assert/strict";
@@ -905,6 +976,44 @@ index 0000000..1963570
 +    assert.equal(f.audio.currentTime,23);
 +    f.controller.stop();
 +});
++
++test("prefers lively and polls without starting a second provider session",async()=>{
++    const seen=[];
++    const replies=[{translated:false,status:2,remainingTime:44},{translated:true,isLivelyVoice:true,url}];
++    const request=createPreferredVoiceRequest(async opts=>{seen.push(opts);return replies.shift();});
++    const result=await awaitVoiceTrack(()=>request(new AbortController().signal),new AbortController().signal,()=>{},async()=>{});
++    assert.equal(result.isLivelyVoice,true);
++    assert.deepEqual(seen,[{lively:true,language:"en",firstRequest:true},{lively:true,language:"en",firstRequest:false}]);
++});
++test("lively unavailable falls back once and preserves the actual voice mode",async()=>{
++    const seen=[];
++    const request=createPreferredVoiceRequest(async opts=>{
++        seen.push(opts);
++        if(opts.lively)throw Object.assign(new Error("not available"),{data:{status:7}});
++        return {translated:true,isLivelyVoice:false,url};
++    });
++    const result=await request(new AbortController().signal);
++    assert.equal(result.isLivelyVoice,false);
++    assert.deepEqual(seen,[{lively:true,language:"en",firstRequest:true},{lively:false,language:"en",firstRequest:true}]);
++});
++test("a provider wait is counted using actual seconds even when audio is requested",async()=>{
++    const seen=[],remaining=[];
++    const replies=[{translated:false,status:6,remainingTime:12},{translated:true,isLivelyVoice:true,url}];
++    const req=createPreferredVoiceRequest(async op=>{seen.push(op);return replies.shift();});
++    const abort=new AbortController();
++    const res=await awaitVoiceTrack(()=>req(abort.signal),abort.signal,(status,sec)=>remaining.push([status,sec]),async()=>{});
++    assert.deepEqual(remaining,[["waiting",12]]);
++    assert.equal(seen.every(x=>x.lively),true);
++    assert.equal(res.translated,true);
++});
++test("provider outright refusal has no countdown and a specific reason",async()=>{
++    const req=createPreferredVoiceRequest(async()=>{throw Object.assign(new Error("rejected"),{data:{status:0}});});
++    const abort=new AbortController(), seen=[];
++    const result=await awaitVoiceTrack(()=>req(abort.signal),abort.signal,(...e)=>seen.push(e),async()=>{});
++    assert.deepEqual(seen,[]);
++    assert.equal(result.failure,"provider-unavailable");
++});
+\ No newline at end of file
 diff --git a/mods/test/yandexVoiceButton.test.js b/mods/test/yandexVoiceButton.test.js
 new file mode 100644
 index 0000000..7efb32d
