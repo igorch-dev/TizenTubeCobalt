@@ -5,6 +5,9 @@ on:
       upstream_tag:
         description: Official stable tag, e.g. v2.0.3
         required: true
+      draft_id:
+        description: Numeric release draft ID in this repository
+        required: true
       apk_sha256:
         description: SHA-256 of the tested APK staged in this repository's draft
         required: true
@@ -22,6 +25,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+      DRAFT_ID: ${{ inputs.draft_id }}
       EXPECTED_SHA: ${{ inputs.apk_sha256 }}
       SIGNER_SHA: ${{ vars.COBALT_SIGNER_SHA256 }}
     steps:
@@ -36,14 +40,19 @@ jobs:
           [[ "$ref" == "$UPSTREAM_TAG" ]]
           upstream="$(gh api "repos/reisxd/TizenTubeCobalt/commits/$UPSTREAM_TAG" --jq '.sha')"
           [[ "$upstream" =~ ^[a-f0-9]{40}$ ]]
-          release="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,tagName,targetCommitish,assets)"
+          [[ "$DRAFT_ID" =~ ^[0-9]{1,15}$ ]]
+          release="$(gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID")"
           jq -e --arg tag "$tag" --arg commit "$GITHUB_SHA" '
-            .isDraft and (.isPrerelease | not) and .tagName == $tag and .targetCommitish == $commit
+            .draft and (.prerelease | not) and .tag_name == $tag and .target_commitish == $commit
             and ([.assets[].name] | sort) == ["CobaltVoice-arm64.apk","release-sha256.txt","upstream-revision.txt"]
           ' <<<"$release" >/dev/null
           tmp="$(mktemp -d "$RUNNER_TEMP/cobalt-stage.XXXXXX")"
           cd "$tmp"
-          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern CobaltVoice-arm64.apk --pattern release-sha256.txt --pattern upstream-revision.txt
+          for asset in CobaltVoice-arm64.apk release-sha256.txt upstream-revision.txt; do
+            id="$(jq -er --arg name "$asset" '.assets[] | select(.name == $name) | .id' <<<"$release")"
+            [[ "$id" =~ ^[0-9]{1,15}$ ]]
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$asset"
+          done
           for f in CobaltVoice-arm64.apk release-sha256.txt upstream-revision.txt; do test -f "$f" && test ! -L "$f"; done
           [[ "$(cat upstream-revision.txt)" == "$upstream" ]]
           printf '%s  CobaltVoice-arm64.apk\n' "${EXPECTED_SHA,,}" | sha256sum -c
@@ -70,4 +79,8 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$UPSTREAM_TAG" =~ ^v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]
-          gh release edit "voice-$UPSTREAM_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          [[ "$DRAFT_ID" =~ ^[0-9]{1,15}$ ]]
+          tag="voice-$UPSTREAM_TAG"
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" \
+            -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -F draft=false -f make_latest=true \
+            | jq -e --arg tag "$tag" '.draft == false and .tag_name == $tag' >/dev/null
