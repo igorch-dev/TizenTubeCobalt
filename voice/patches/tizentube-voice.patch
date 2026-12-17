@@ -226,10 +226,10 @@ index 0000000..b73fc97
 \ No newline at end of file
 diff --git a/mods/features/yandexVoice.js b/mods/features/yandexVoice.js
 new file mode 100644
-index 0000000..fe4dcbc
+index 0000000..8a2a304
 --- /dev/null
 +++ b/mods/features/yandexVoice.js
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,128 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +import VOTClient from "@vot.js/core/client";
 +import { VideoTranslationResponse } from "@vot.js/shared/protos";
@@ -294,8 +294,23 @@ index 0000000..fe4dcbc
 +        duration: Number.isFinite(video.duration) ? video.duration : undefined};
 +}
 +
++export function notifyVoiceFailure(showToast, status) {
++    const text = {
++        "provider-sign-in-or-audio": "Яндекс не выдал озвучку: для живых голосов нужен вход, обычная дорожка недоступна.",
++        "provider-sign-in-required": "Яндекс не выдал озвучку. Для этого видео нужен вход в Яндекс.",
++        "provider-audio-required": "Яндекс не выдал озвучку: сервис запросил исходную аудиодорожку.",
++        "provider-unavailable": "Яндекс не выдал озвучку для этого видео.",
++        "request-error": "Не удалось получить ответ от сервиса озвучки.",
++        "audio-error": "Яндекс выдал озвучку, но её не удалось воспроизвести.",
++        "not-ready": "Яндекс не успел подготовить озвучку. Попробуйте позже.",
++        "no-video": "Откройте видео, чтобы включить озвучку.",
++        "live-unsupported": "Озвучка прямых трансляций здесь не поддерживается.",
++    }[status];
++    if (typeof text === "string") showToast?.("Яндекс Озвучка", text);
++}
++
 +let controller;
-+export function toggleYandexVoice() {
++export function toggleYandexVoice(showToast) {
 +    if (!hasYandexVoice()) return;
 +    if (!controller) {
 +        const attempts = new WeakMap();
@@ -330,6 +345,7 @@ index 0000000..fe4dcbc
 +            },
 +            onStatus: (status, remainingSeconds) => {
 +                window.dispatchEvent(new CustomEvent("tt-yandex-voice-status", {detail:{status, remainingSeconds}}));
++                notifyVoiceFailure(showToast, status);
 +            },
 +        });
 +    }
@@ -769,7 +785,7 @@ index 4206d64..e9fb08c 100644
      "@rollup/plugin-json": "^6.1.0",
      "@rollup/plugin-node-resolve": "^16.0.3",
 diff --git a/mods/resolveCommand.js b/mods/resolveCommand.js
-index 3d2d10d..684547b 100644
+index 3d2d10d..df13b31 100644
 --- a/mods/resolveCommand.js
 +++ b/mods/resolveCommand.js
 @@ -2,13 +2,17 @@ import { configWrite, configRead } from './config.js';
@@ -796,7 +812,7 @@ index 3d2d10d..684547b 100644
              modernUI();
              break;
 +        case 'TT_YANDEX_VOICE':
-+            toggleYandexVoice();
++            toggleYandexVoice(showToast);
 +            break;
          case 'TT_SPEED_SETTINGS_SHOW':
              speedSettings();
@@ -833,12 +849,12 @@ index 99ee7b2..be40295 100644
              include: "**/*.css",
 diff --git a/mods/test/yandexVoice.test.js b/mods/test/yandexVoice.test.js
 new file mode 100644
-index 0000000..7171413
+index 0000000..d9d7702
 --- /dev/null
 +++ b/mods/test/yandexVoice.test.js
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,195 @@
 +import {createPreferredVoiceRequest} from "../features/yandexPreferredVoice.js";
-+import {asBase64} from "../features/yandexVoice.js";
++import {asBase64,notifyVoiceFailure} from "../features/yandexVoice.js";
 +import test from "node:test";
 +import assert from "node:assert/strict";
 +import {approvedAudioUrl, createVoiceOver, awaitVoiceTrack} from "../features/yandexVoiceController.js";
@@ -1005,6 +1021,32 @@ index 0000000..7171413
 +    const result=await awaitVoiceTrack(()=>req(abort.signal),abort.signal,(...e)=>seen.push(e),async()=>{});
 +    assert.deepEqual(seen,[]);
 +    assert.equal(result.failure,"provider-unavailable");
++});
++test("no popups for start, countdown, success, off, or navigation",()=>{
++    for (const status of ["loading","waiting","on","off","idle"]) {
++        notifyVoiceFailure(()=>assert.fail(),status);
++    }
++});
++test("only the final provider refusal raises one popup",async()=>{
++    const seen=[],popups=[];
++    const preferred=createPreferredVoiceRequest(async opt=>{
++        seen.push(opt.lively);
++        if(opt.lively)throw Object.assign(new Error("session required"),{data:{status:7}});
++        return {translated:false,status:6,remainingTime:59};
++    });
++    const video=new Media();
++    const f=createVoiceOver({
++        getVideo:()=>({id:"arj7oStGLkU",video}),
++        requestTrack:(_clip,signal)=>preferred(signal),
++        schedule:()=>1,unschedule:()=>{},
++        onStatus:s=>notifyVoiceFailure((title,text)=>popups.push({title,text}),s),
++        createAudio:()=>assert.fail(),
++    });
++    await f.toggle();f.stop();
++    assert.deepEqual(seen,[true,false]);
++    assert.equal(popups.length,1);
++    assert.match(popups[0].text,/нужен вход/);
++    assert.equal(video.volume,.8);
 +});
 \ No newline at end of file
 diff --git a/mods/test/yandexVoiceButton.test.js b/mods/test/yandexVoiceButton.test.js
