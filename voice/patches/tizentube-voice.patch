@@ -178,7 +178,7 @@ index 0000000..8460785
 +});
 diff --git a/mods/features/yandexPreferredVoice.js b/mods/features/yandexPreferredVoice.js
 new file mode 100644
-index 0000000..b73fc97
+index 0000000..3c8ee14
 --- /dev/null
 +++ b/mods/features/yandexPreferredVoice.js
 @@ -0,0 +1,41 @@
@@ -216,7 +216,7 @@ index 0000000..b73fc97
 +                    continue;
 +                }
 +                if ((code===0||code===7) && lively) { livelyRequiresSignIn=code===7; lively=false; continue; }
-+                if (code===0||code===7) return {translated:false,failure:code===7||livelyRequiresSignIn ? "provider-sign-in-required" : "provider-unavailable"};
++                if (code===0||code===7) return {translated:false,failure:code===7 ? "provider-sign-in-required" : livelyRequiresSignIn ? "provider-normal-unavailable" : "provider-unavailable"};
 +                throw e;
 +            }
 +        }
@@ -226,10 +226,10 @@ index 0000000..b73fc97
 \ No newline at end of file
 diff --git a/mods/features/yandexVoice.js b/mods/features/yandexVoice.js
 new file mode 100644
-index 0000000..8a2a304
+index 0000000..f1a7cc8
 --- /dev/null
 +++ b/mods/features/yandexVoice.js
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,129 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +import VOTClient from "@vot.js/core/client";
 +import { VideoTranslationResponse } from "@vot.js/shared/protos";
@@ -296,8 +296,9 @@ index 0000000..8a2a304
 +
 +export function notifyVoiceFailure(showToast, status) {
 +    const text = {
-+        "provider-sign-in-or-audio": "Яндекс не выдал озвучку: для живых голосов нужен вход, обычная дорожка недоступна.",
-+        "provider-sign-in-required": "Яндекс не выдал озвучку. Для этого видео нужен вход в Яндекс.",
++        "provider-sign-in-or-audio": "Живые голоса недоступны без авторизации. Для обычных голосов Яндекс запросил исходное аудио.",
++        "provider-normal-unavailable": "Яндекс не выдал обычную озвучку для этого видео. Живые голоса недоступны без авторизации.",
++        "provider-sign-in-required": "Яндекс запросил авторизацию. Вход в Яндекс из Cobalt недоступен.",
 +        "provider-audio-required": "Яндекс не выдал озвучку: сервис запросил исходную аудиодорожку.",
 +        "provider-unavailable": "Яндекс не выдал озвучку для этого видео.",
 +        "request-error": "Не удалось получить ответ от сервиса озвучки.",
@@ -849,10 +850,10 @@ index 99ee7b2..be40295 100644
              include: "**/*.css",
 diff --git a/mods/test/yandexVoice.test.js b/mods/test/yandexVoice.test.js
 new file mode 100644
-index 0000000..d9d7702
+index 0000000..56f8999
 --- /dev/null
 +++ b/mods/test/yandexVoice.test.js
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,208 @@
 +import {createPreferredVoiceRequest} from "../features/yandexPreferredVoice.js";
 +import {asBase64,notifyVoiceFailure} from "../features/yandexVoice.js";
 +import test from "node:test";
@@ -1045,8 +1046,21 @@ index 0000000..d9d7702
 +    await f.toggle();f.stop();
 +    assert.deepEqual(seen,[true,false]);
 +    assert.equal(popups.length,1);
-+    assert.match(popups[0].text,/нужен вход/);
++    assert.match(popups[0].text,/обычных голосов Яндекс запросил исходное аудио/);
 +    assert.equal(video.volume,.8);
++});
++test("auth for lively plus refusal for ordinary reports the ordinary refusal",async()=>{
++    const seen=[],popups=[];
++    const preferred=createPreferredVoiceRequest(async opt=>{
++        seen.push(opt.lively);
++        throw Object.assign(new Error("provider"),{data:{status:opt.lively?7:0}});
++    });
++    const abort=new AbortController();
++    const result=await awaitVoiceTrack(()=>preferred(abort.signal),abort.signal,()=>assert.fail());
++    assert.deepEqual(seen,[true,false]);
++    assert.equal(result.failure,"provider-normal-unavailable");
++    notifyVoiceFailure((title,text)=>popups.push(text),result.failure);
++    assert.deepEqual(popups,["Яндекс не выдал обычную озвучку для этого видео. Живые голоса недоступны без авторизации."]);
 +});
 \ No newline at end of file
 diff --git a/mods/test/yandexVoiceButton.test.js b/mods/test/yandexVoiceButton.test.js
