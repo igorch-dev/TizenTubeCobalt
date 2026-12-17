@@ -178,16 +178,17 @@ index 0000000..8460785
 +});
 diff --git a/mods/features/yandexPreferredVoice.js b/mods/features/yandexPreferredVoice.js
 new file mode 100644
-index 0000000..8c6ff79
+index 0000000..b73fc97
 --- /dev/null
 +++ b/mods/features/yandexPreferredVoice.js
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,41 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +// This path never requests credentials, uploads source audio, or fabricates a countdown.
 +export function createPreferredVoiceRequest(request, initialLanguage = "en") {
 +    let lively = initialLanguage === "en";
 +    let language = initialLanguage;
 +    let correctedLanguage = false;
++    let livelyRequiresSignIn = false;
 +    const started = new Set();
 +    return async function getTrack(signal) {
 +        for (let attempt=0; attempt<3 && !signal.aborted; attempt++) {
@@ -198,9 +199,9 @@ index 0000000..8c6ff79
 +                const r=await request({lively,language,firstRequest});
 +                if (signal.aborted) return null;
 +                if (r?.translated) return r;
-+                if (r?.status===6 && !(Number.isFinite(r.remainingTime) && r.remainingTime > 0)) {
++                if (r?.status===6) {
 +                    if (lively) { lively=false; continue; }
-+                    return {...r, failure:"provider-unavailable"};
++                    return {...r, failure:livelyRequiresSignIn ? "provider-sign-in-or-audio" : "provider-audio-required"};
 +                }
 +                return r;
 +            } catch (e) {
@@ -214,8 +215,8 @@ index 0000000..8c6ff79
 +                    if (language!=="en") lively=false;
 +                    continue;
 +                }
-+                if ((code===0||code===7) && lively) { lively=false; continue; }
-+                if (code===0||code===7) return {translated:false,failure:"provider-unavailable"};
++                if ((code===0||code===7) && lively) { livelyRequiresSignIn=code===7; lively=false; continue; }
++                if (code===0||code===7) return {translated:false,failure:code===7||livelyRequiresSignIn ? "provider-sign-in-required" : "provider-unavailable"};
 +                throw e;
 +            }
 +        }
@@ -225,10 +226,10 @@ index 0000000..8c6ff79
 \ No newline at end of file
 diff --git a/mods/features/yandexVoice.js b/mods/features/yandexVoice.js
 new file mode 100644
-index 0000000..d0d0eff
+index 0000000..fe4dcbc
 --- /dev/null
 +++ b/mods/features/yandexVoice.js
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,112 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +import VOTClient from "@vot.js/core/client";
 +import { VideoTranslationResponse } from "@vot.js/shared/protos";
@@ -293,23 +294,8 @@ index 0000000..d0d0eff
 +        duration: Number.isFinite(video.duration) ? video.duration : undefined};
 +}
 +
-+export function voiceFailureMessage(status) {
-+    switch (status) {
-+        case "provider-unavailable":
-+            return "Для этого видео Яндекс не выдал перевод";
-+        case "no-video":
-+        case "live-unsupported":
-+        case "not-ready":
-+        case "request-error":
-+        case "audio-error":
-+            return "Не удалось включить перевод";
-+        default:
-+            return null;
-+    }
-+}
-+
 +let controller;
-+export function toggleYandexVoice(showToast) {
++export function toggleYandexVoice() {
 +    if (!hasYandexVoice()) return;
 +    if (!controller) {
 +        const attempts = new WeakMap();
@@ -344,8 +330,6 @@ index 0000000..d0d0eff
 +            },
 +            onStatus: (status, remainingSeconds) => {
 +                window.dispatchEvent(new CustomEvent("tt-yandex-voice-status", {detail:{status, remainingSeconds}}));
-+                const failure = voiceFailureMessage(status);
-+                if (failure) showToast("Яндекс Озвучка", failure);
 +            },
 +        });
 +    }
@@ -360,10 +344,10 @@ index 0000000..d0d0eff
 +}
 diff --git a/mods/features/yandexVoiceController.js b/mods/features/yandexVoiceController.js
 new file mode 100644
-index 0000000..6522469
+index 0000000..a75e977
 --- /dev/null
 +++ b/mods/features/yandexVoiceController.js
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,162 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +// Playback lifecycle follows the same principles as the public anddea/COOLak
 +// implementation: bind to the current video, ignore stale results and align seeks.
@@ -399,9 +383,8 @@ index 0000000..6522469
 +        const result = await track();
 +        if (signal.aborted) return null;
 +        if (result?.translated === true) return result;
-+        // WAITING and LONG_WAITING are provider-side preparation. Do not retry
-+        // AUDIO_REQUESTED (6): this client never uploads media back to Yandex.
-+        if (result?.translated !== false || (![2,3].includes(result.status) && !(result.status === 6 && result.remainingTime > 0))) return result;
++        // Only WAITING and LONG_WAITING have a preparation ETA.
++        if (result?.translated !== false || ![2,3].includes(result.status)) return result;
 +        const seconds = Number.isFinite(result.remainingTime) && result.remainingTime > 0 &&
 +            result.remainingTime <= 86400 ? result.remainingTime : null;
 +        reportStatus("waiting", seconds);
@@ -489,7 +472,7 @@ index 0000000..6522469
 +            sync(s);
 +            if (!active(s)) return;
 +            const source = result?.translated === true ? approvedAudioUrl(result.url) : null;
-+            if (!source) { stop(result?.failure === "provider-unavailable" ? result.failure : (result?.translated === false ? "not-ready" : "audio-error")); return; }
++            if (!source) { stop(result?.translated === false ? (result.failure ?? "not-ready") : "audio-error"); return; }
 +            const audio = createAudio();
 +            s.audio = audio;
 +            audio.preload = "auto";
@@ -786,7 +769,7 @@ index 4206d64..e9fb08c 100644
      "@rollup/plugin-json": "^6.1.0",
      "@rollup/plugin-node-resolve": "^16.0.3",
 diff --git a/mods/resolveCommand.js b/mods/resolveCommand.js
-index 3d2d10d..df13b31 100644
+index 3d2d10d..684547b 100644
 --- a/mods/resolveCommand.js
 +++ b/mods/resolveCommand.js
 @@ -2,13 +2,17 @@ import { configWrite, configRead } from './config.js';
@@ -813,7 +796,7 @@ index 3d2d10d..df13b31 100644
              modernUI();
              break;
 +        case 'TT_YANDEX_VOICE':
-+            toggleYandexVoice(showToast);
++            toggleYandexVoice();
 +            break;
          case 'TT_SPEED_SETTINGS_SHOW':
              speedSettings();
@@ -850,10 +833,10 @@ index 99ee7b2..be40295 100644
              include: "**/*.css",
 diff --git a/mods/test/yandexVoice.test.js b/mods/test/yandexVoice.test.js
 new file mode 100644
-index 0000000..bddff6b
+index 0000000..7171413
 --- /dev/null
 +++ b/mods/test/yandexVoice.test.js
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,169 @@
 +import {createPreferredVoiceRequest} from "../features/yandexPreferredVoice.js";
 +import {asBase64} from "../features/yandexVoice.js";
 +import test from "node:test";
@@ -996,15 +979,25 @@ index 0000000..bddff6b
 +    assert.equal(result.isLivelyVoice,false);
 +    assert.deepEqual(seen,[{lively:true,language:"en",firstRequest:true},{lively:false,language:"en",firstRequest:true}]);
 +});
-+test("a provider wait is counted using actual seconds even when audio is requested",async()=>{
++test("an audio request with 59 seconds is not a preparation countdown",async()=>{
 +    const seen=[],remaining=[];
-+    const replies=[{translated:false,status:6,remainingTime:12},{translated:true,isLivelyVoice:true,url}];
-+    const req=createPreferredVoiceRequest(async op=>{seen.push(op);return replies.shift();});
++    const req=createPreferredVoiceRequest(async op=>{
++        seen.push(op);
++        if(op.lively)throw Object.assign(new Error("session required"),{data:{status:7}});
++        return {translated:false,status:6,remainingTime:59};
++    });
 +    const abort=new AbortController();
-+    const res=await awaitVoiceTrack(()=>req(abort.signal),abort.signal,(status,sec)=>remaining.push([status,sec]),async()=>{});
-+    assert.deepEqual(remaining,[["waiting",12]]);
-+    assert.equal(seen.every(x=>x.lively),true);
-+    assert.equal(res.translated,true);
++    const res=await awaitVoiceTrack(()=>req(abort.signal),abort.signal,(status,sec)=>remaining.push([status,sec]),async()=>assert.fail());
++    assert.deepEqual(remaining,[]);
++    assert.deepEqual(seen.map(x=>x.lively),[true,false]);
++    assert.equal(res.failure,"provider-sign-in-or-audio");
++});
++test("the controller shows one specific terminal error without starting native playback",async()=>{
++    const f=fixture(async()=>({translated:false,status:6,remainingTime:59,failure:"provider-audio-required"}));
++    await f.controller.toggle(); await flush();
++    assert.deepEqual(f.statuses,["loading","provider-audio-required"]);
++    assert.equal(f.audio.src,"");
++    assert.equal(f.video.volume,.8);
 +});
 +test("provider outright refusal has no countdown and a specific reason",async()=>{
 +    const req=createPreferredVoiceRequest(async()=>{throw Object.assign(new Error("rejected"),{data:{status:0}});});
@@ -1016,13 +1009,12 @@ index 0000000..bddff6b
 \ No newline at end of file
 diff --git a/mods/test/yandexVoiceButton.test.js b/mods/test/yandexVoiceButton.test.js
 new file mode 100644
-index 0000000..e6f31de
+index 0000000..faea6b3
 --- /dev/null
 +++ b/mods/test/yandexVoiceButton.test.js
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,71 @@
 +import test from 'node:test';
 +import assert from 'node:assert/strict';
-+import { voiceFailureMessage } from '../features/yandexVoice.js';
 +import { addVoiceButton, attachVoiceAction, remainingLabel, voicePresentation, paintVoiceButton } from '../ui/yandexVoiceButton.js';
 +
 +test('places voice after Gemini without mutating native controls', () => {
@@ -1062,10 +1054,7 @@ index 0000000..e6f31de
 +    assert.deepEqual(voicePresentation("waiting",65), {busy:true,active:false,text:"1:05"});
 +    assert.deepEqual(voicePresentation("loading",null), {busy:true,active:false,text:"…"});
 +    assert.deepEqual(voicePresentation("on",null), {busy:false,active:true,text:null});
-+    for (const status of ["off","idle","loading","waiting","on"]) assert.equal(voiceFailureMessage(status),null);
 +    const failures=["not-ready","request-error","audio-error","no-video","live-unsupported"];
-+    assert.equal(new Set(failures.map(voiceFailureMessage)).size,1);
-+    assert.ok(voiceFailureMessage("audio-error"));
 +});
 +test("inline timer temporarily hides only the icon and restores it on completion", () => {
 +    const css = () => {
@@ -1095,7 +1084,6 @@ index 0000000..e6f31de
 +    assert.equal(attrs.get("aria-pressed"),"true");
 +    assert.equal(c.style.getPropertyValue("background-color"),"rgba(255,255,255,.10)");
 +});
-\ No newline at end of file
 diff --git a/mods/ui/customUI.js b/mods/ui/customUI.js
 index baddfc9..f587cdb 100644
 --- a/mods/ui/customUI.js
