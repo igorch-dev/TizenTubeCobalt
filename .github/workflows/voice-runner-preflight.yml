@@ -1,0 +1,28 @@
+name: Cobalt isolated runner preflight
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'igorch-dev/TizenTubeCobalt' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, X64, cobalt-voice-windows-vm]
+    timeout-minutes: 5
+    steps:
+      - name: Verify the isolated Linux build host
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(id -un)" == cobalt-runner && "$(id -u)" != 0 ]]
+          [[ "$(hostname)" == cobalt-release-runner ]]
+          [[ "$(systemd-detect-virt)" != none ]]
+          if findmnt -rn -o FSTYPE | grep -Eq '^(9p|drvfs|virtiofs|vboxsf|fuse.vmhgfs-fuse|cifs)$'; then
+            echo 'Host filesystem must not be shared'
+            exit 2
+          fi
+          available="$(df -Pk "$RUNNER_TEMP" | awk 'END {print $4}')"
+          (( available >= 104857600 ))
+          for tool in curl git clang gperf pkg-config python3 node npm zip unzip; do command -v "$tool" >/dev/null; done
+          test -e /lib/ld-linux.so.2
+          curl --proto '=https' --silent --show-error --fail --max-time 10 https://api.github.com/meta -o /dev/null
+          echo 'Dedicated non-admin Linux VM, toolchain, disk and HTTPS verified.'
