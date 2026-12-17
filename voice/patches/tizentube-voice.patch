@@ -1016,10 +1016,10 @@ index 0000000..bddff6b
 \ No newline at end of file
 diff --git a/mods/test/yandexVoiceButton.test.js b/mods/test/yandexVoiceButton.test.js
 new file mode 100644
-index 0000000..7efb32d
+index 0000000..e6f31de
 --- /dev/null
 +++ b/mods/test/yandexVoiceButton.test.js
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,75 @@
 +import test from 'node:test';
 +import assert from 'node:assert/strict';
 +import { voiceFailureMessage } from '../features/yandexVoice.js';
@@ -1084,13 +1084,16 @@ index 0000000..7efb32d
 +    paintVoiceButton(c,"waiting",65,c);
 +    assert.equal(badge.textContent,"1:05");
 +    assert.equal(icon.style.getPropertyValue("visibility"),"hidden");
-+    assert.equal(c.style.getPropertyValue("outline"),"2px solid rgba(255,255,255,.85)");
++    assert.equal(c.style.getPropertyValue("outline"),"");
++    assert.equal(c.style.getPropertyValue("background-color"),"");
++    assert.match(badge.style.cssText,/color:#fff/);
 +    paintVoiceButton(c,"waiting",64,null);
 +    assert.equal(badge.textContent,"1:04");
 +    paintVoiceButton(c,"on",null,null);
 +    assert.equal(badge,null);
 +    assert.equal(icon.style.getPropertyValue("visibility"),"");
 +    assert.equal(attrs.get("aria-pressed"),"true");
++    assert.equal(c.style.getPropertyValue("background-color"),"rgba(255,255,255,.10)");
 +});
 \ No newline at end of file
 diff --git a/mods/ui/customUI.js b/mods/ui/customUI.js
@@ -1245,10 +1248,10 @@ index baddfc9..f587cdb 100644
 \ No newline at end of file
 diff --git a/mods/ui/yandexVoiceButton.js b/mods/ui/yandexVoiceButton.js
 new file mode 100644
-index 0000000..5e8e0bd
+index 0000000..0aa8cef
 --- /dev/null
 +++ b/mods/ui/yandexVoiceButton.js
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,95 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +const voiceType = 'TRANSPORT_CONTROLS_BUTTON_TYPE_TT_YANDEX_VOICE';
 +const geminiType = 'TRANSPORT_CONTROLS_BUTTON_TYPE_YOUCHAT_BUTTON';
@@ -1293,21 +1296,28 @@ index 0000000..5e8e0bd
 +}
 +
 +const hiddenIcons = new WeakMap();
++const nativeFills = new WeakMap();
 +export function paintVoiceButton(control, status, seconds, activeElement) {
 +    if (!control) return;
 +    const {busy, active, text} = voicePresentation(status, seconds);
 +    const renderer = control.closest('ytlr-button-renderer');
-+    const focused = !!activeElement && (activeElement === control ||
-+        (renderer ?? control).contains(activeElement));
++    const focused = (!!activeElement && (activeElement === control ||
++        (renderer ?? control).contains(activeElement))) ||
++        (renderer ?? control).matches?.(':focus-visible, :focus-within');
 +    control.setAttribute('aria-pressed', String(active));
 +    control.setAttribute('aria-busy', String(busy));
-+    control.style.setProperty('background-color', active ? 'rgba(255,255,255,.24)' : 'transparent', 'important');
++    if (!nativeFills.has(control)) {
++        nativeFills.set(control, [control.style.getPropertyValue('background-color'),
++            control.style.getPropertyPriority('background-color')]);
++    }
 +    if (focused) {
-+        control.style.setProperty('outline', '2px solid rgba(255,255,255,.85)', 'important');
-+        control.style.setProperty('outline-offset', '-2px', 'important');
++        // Let YouTube paint its own focus shape, without a second outline.
++        const [value, priority] = nativeFills.get(control);
++        if (value) control.style.setProperty('background-color', value, priority);
++        else control.style.removeProperty('background-color');
 +    } else {
-+        control.style.removeProperty('outline');
-+        control.style.removeProperty('outline-offset');
++        control.style.setProperty('background-color',
++            active ? 'rgba(255,255,255,.10)' : 'transparent', 'important');
 +    }
 +
 +    const icon = control.querySelector('yt-button-graphic yt-icon');
@@ -1332,7 +1342,7 @@ index 0000000..5e8e0bd
 +        timer.setAttribute('aria-hidden','true');
 +        timer.style.cssText = 'position:absolute;inset:0;display:grid;place-items:center;'+
 +            'font:600 clamp(14px,1.18vw,22px)/1 Roboto,Arial,sans-serif;'+
-+            'font-variant-numeric:tabular-nums;white-space:nowrap;pointer-events:none;color:inherit';
++            'font-variant-numeric:tabular-nums;white-space:nowrap;pointer-events:none;color:#fff;text-shadow:0 1px 3px #000,0 0 2px #000';
 +        control.append(timer);
 +    }
 +    if (timer.textContent !== text) timer.textContent = text;
