@@ -48,8 +48,12 @@ jobs:
           [[ "$(cat upstream-revision.txt)" == "$upstream" ]]
           printf '%s  CobaltVoice-arm64.apk\n' "${EXPECTED_SHA,,}" | sha256sum -c
           sha256sum CobaltVoice-arm64.apk upstream-revision.txt | diff -u release-sha256.txt -
-          sdkmanager 'build-tools;36.0.0' > /dev/null
-          bt="$ANDROID_HOME/build-tools/36.0.0"
+          tools_dir="$(mktemp -d "$RUNNER_TEMP/cobalt-tools.XXXXXX")"
+          curl --proto '=https' --fail --retry 3 --silent --show-error \
+            https://dl.google.com/android/repository/build-tools_r36_linux.zip -o "$tools_dir/build-tools.zip"
+          printf '%s  %s\n' '5d9ac77fb6ff43d9da518a337b4fcf8f9097113df531d99ccefe80ef7ce8250b' "$tools_dir/build-tools.zip" | sha256sum -c
+          unzip -q "$tools_dir/build-tools.zip" -d "$tools_dir"
+          bt="$tools_dir/android-16"
           "$bt/aapt2" dump badging CobaltVoice-arm64.apk > badging.txt
           version="${UPSTREAM_TAG#v}"
           IFS=. read -r major minor patch <<<"$version"
